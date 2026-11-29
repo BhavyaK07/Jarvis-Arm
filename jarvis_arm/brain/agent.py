@@ -154,6 +154,9 @@ at something that needs them (like handover): finish(success=false) and say what
 - If an object can't be reached or a skill keeps refusing, give up on that object and move on or finish.
 
 Finishing:
+- After a task that moved two or more objects, scan once more and check that each one ended up where \
+it should. An object that fell or bounced away shows up as 'missing', with a new 'on_table' id where it \
+really is. Fix anything that isn't right, or report it.
 - When the task is done, or cannot be done, call finish(success, summary). The summary is one short \
 sentence for the user, saying what you actually did (and what failed, if anything).
 - Keep it short: don't call say for routine progress; finish reports the result.

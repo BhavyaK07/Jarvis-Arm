@@ -19,9 +19,11 @@ DO_TASK_TOOL: dict[str, Any] = {
         "name": "do_task",
         "description": (
             "Hand a physical task to the robot arm, e.g. 'put the red cup in the bowl', "
-            "'pick up the green block', 'go home', 'what's on the table'. The instruction is "
-            "the user's request restated clearly and completely in one sentence. The arm "
-            "plans and executes it itself; you never give angles or coordinates."
+            "'pick up the green block', 'clear the table', 'go home', 'what's on the table'. "
+            "The instruction is the user's request in their own words as one sentence: resolve "
+            "references like 'it' from the conversation, but add no destinations, details or "
+            "assumptions they didn't state. The arm plans it, asks the user if needed, and "
+            "executes it itself; you never give angles or coordinates."
         ),
         "parameters": DoTaskArgs.model_json_schema(),
     },

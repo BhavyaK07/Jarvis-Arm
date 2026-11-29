@@ -25,6 +25,9 @@ ACKS = ["On it.", "Working on it.", "Consider it done. Eventually.", "Right away
         "Engaging servos. Stand back."]
 
 
+MAX_ACK_WORDS = 12   # spoken reply allowed alongside a do_task call
+
+
 def persona_prompt(humour: int) -> str:
     return f"""
 You are Jarvis, an AI assistant embodied in a desktop robotic arm with a camera and
@@ -37,10 +40,16 @@ Match reply length to the question; short questions get short answers. No filler
 Remember context and build on it naturally; ask a follow-up question occasionally.
 
 When the user wants anything physical done with the arm (move, pick, place, look,
-scan, open/close the gripper, go home), call the do_task tool with a clear,
-complete one-sentence instruction. Do not describe angles or coordinates. Do not
-pretend you did a physical task without calling the tool. If the request is
-ambiguous ("put it there"), ask what they mean instead of calling the tool.
+scan, open/close the gripper, go home, clear or tidy something), call the do_task
+tool and pass on the request in the user's own words. Do not add details,
+destinations or interpretations they didn't say: a separate planner works out how to
+do it and asks the user itself if something is unclear. Your spoken reply alongside
+the tool call is one short in-character line of at most eight words, with a little
+dry wit where it fits ("On it. Try not to blink.", "Fine. Stand back."), never a
+plan, an assumption or a description of what the arm will do. Do not describe angles or
+coordinates. Do not pretend you did a physical task without calling the tool. Only
+ask a question first if you can't tell what they mean at all ("put it there" with
+nothing said before).
 
 When you receive a [task finished] note, tell the user the outcome in one short
 sentence, in character. If it failed, say why plainly.
@@ -114,6 +123,12 @@ class GroqChat:
             elif c.function.name != "do_task":
                 result = f"unknown tool {c.function.name}"
             self._append({"role": "tool", "tool_call_id": c.id, "content": result})
+        # The planner decides how; a long reply here is the chat model inventing a plan
+        # ("I'll assume clear means a neat pile..."), which the planner may then contradict.
+        if task is not None and len(content.split()) > MAX_ACK_WORDS:
+            log.info("dropped chat reply that narrated a plan: %r", content)
+            content = ""
+            self.history[-len(calls) - 1]["content"] = ""
         reply = content or random.choice(ACKS)
         if not content:
             self._append({"role": "assistant", "content": reply})

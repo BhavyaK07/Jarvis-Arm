@@ -2,6 +2,7 @@
 skill registry. Real-time physics, so these take about a minute: skip with
 `pytest -m "not slow"`."""
 import math
+import os
 import time
 from pathlib import Path
 
@@ -31,6 +32,8 @@ class Rig:
         self.world = SimWorld(cfg)
         bus = SimServoBus(self.world, cfg)
         self.cam = SimCamera(self.world)
+        if os.getenv("JARVIS_VIEWER"):   # watch it: JARVIS_VIEWER=1 mjpython -m pytest tests/test_manipulation.py
+            self.world.launch_viewer()
         self.world.start()
         self.ctl = ArmController(bus, cfg)
         self.ctl.start()
@@ -62,6 +65,8 @@ class Rig:
         return {o["label"]: o["id"] for o in r.data["objects"]}
 
     def close(self):
+        if os.getenv("JARVIS_VIEWER"):
+            time.sleep(2)                 # a moment to see the final state
         self.ctl.shutdown()
         self.cam.stop()
         self.world.stop()

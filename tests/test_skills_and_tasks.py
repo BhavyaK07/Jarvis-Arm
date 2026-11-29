@@ -122,3 +122,35 @@ def test_halt_during_step_aborts_task(mock_ctx, registry, cfg):
     runner = TaskRunner(HaltMidway(), registry, mock_ctx, cfg.agent, cfg.logging.dir)
     res = runner.run_sync("x")
     assert "aborted" in res.summary and "voice stop" in res.summary
+
+
+def test_handover_reply_needs_a_clear_yes():
+    from jarvis_arm.skills.manipulation import handover_reply
+    for take in ("got it", "Thanks!", "ok", "yes I have it", "you can let go"):
+        assert handover_reply(take) == "take", take
+    for wait in ("no", "not yet", "wait a second", "no, I don't have it"):
+        assert handover_reply(wait) == "wait", wait
+    for other in ("put everything in the bowl", "what is that", "give me the cup instead"):
+        assert handover_reply(other) == "other", other
+
+
+def test_handover_keeps_holding_on_an_unrelated_reply(mock_ctx, registry):
+    cup = registry.call(mock_ctx, "find", {"description": "red cup"}).data["objects"][0]
+    assert registry.call(mock_ctx, "pick", {"object_id": cup["id"]}).ok
+    mock_ctx.ask_user = lambda q, **kw: "put everything in the bowl"
+    r = registry.call(mock_ctx, "handover", {})
+    assert not r.ok and r.data["user_said"] == "put everything in the bowl"
+    assert mock_ctx.scene.held() is not None and mock_ctx.sim_world.held is not None
+
+
+def test_chat_does_not_narrate_a_plan_with_a_task():
+    call = SimpleNamespace(id="c1", function=SimpleNamespace(
+        name="do_task", arguments=json.dumps({"instruction": "clear the table"})))
+    plan = ("I'll assume clear means move stuff off the surface and into a neat pile. "
+            "If you had a bin in mind, let me know.")
+    fake = FakeGroq([_msg(plan, [call]), _msg("On it.", [call])])
+    chat = GroqChat(ChatCfg(), "k", client=fake)
+    turn = chat.respond("clear the table")
+    assert turn.task == "clear the table" and "assume" not in turn.reply
+    assert all("assume" not in (m.get("content") or "") for m in chat.history)
+    assert chat.respond("clear the table").reply == "On it."    # short acks pass through

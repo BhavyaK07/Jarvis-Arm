@@ -65,6 +65,19 @@ DEFAULT_WIDTH_M = 0.04           # assumed object width if the camera can't meas
 JAW_CLEARANCE_M = 0.02    # gap to keep between the moving finger's sweep and a neighbour's edge
 LIFT_CHECK_M = 0.02        # first part of the lift is guarded: a jaw caught on a neighbour stalls it
 _NEGATIVE = re.compile(r"\b(no|not yet|wait|hold on|don'?t|stop)\b", re.I)
+_TAKEN = re.compile(r"\b(got it|got them|have it|i'?ve got|took it|thanks?|thank you|ok(ay)?|yes|yeah|yep|"
+                    r"let go|release( it)?|done)\b", re.I)
+
+
+def handover_reply(ans: str) -> str:
+    """'take' = let go, 'wait' = keep holding and keep listening, 'other' = the user
+    said something else (e.g. a new instruction): keep holding and hand it back to
+    the planner. Only a clear yes releases: an unrelated sentence dropped the
+    object in a live sim test (2026-11-28)."""
+    if _NEGATIVE.search(ans):
+        return "wait"
+    return "take" if _TAKEN.search(ans) else "other"
+
 
 
 # ----------------------------------------------------------------- helpers
@@ -438,7 +451,11 @@ def handover(ctx: "SkillContext", held: SceneObject) -> SkillResult:
         speak = False
         if ans is None:
             break
-        if ans == "<poll>" or not _NEGATIVE.search(ans):
+        reply = "take" if ans == "<poll>" else handover_reply(ans)
+        if reply == "other":
+            return SkillResult(False, f"still holding the {held.label}: the user said '{ans}' instead of "
+                                      f"taking it", {"user_said": ans})
+        if reply == "take":
             ctx.controller.set_gripper(ctx.cfg.gripper.pregrasp_deg)
             time.sleep(1.0)
             ctx.controller.move_to_named("home", speed_dps=h.speed_dps)

@@ -16,8 +16,11 @@ def register(reg: SkillRegistry) -> None:
             return SkillResult(False, "not holding anything to hand over; pick something first")
         if ctx.simulated:   # mock mode: no arm geometry, just the conversation
             ans = ctx.ask_user(f"Here's the {held.label}. Say 'got it' when you have it.")
-            if ans is None or manipulation._NEGATIVE.search(ans):
+            if ans is None or manipulation.handover_reply(ans) == "wait":
                 return SkillResult(False, f"nobody took the {held.label}; still holding it")
+            if manipulation.handover_reply(ans) == "other":
+                return SkillResult(False, f"still holding the {held.label}: the user said '{ans}' instead of "
+                                          f"taking it", {"user_said": ans})
             ctx.sim_world.held = None
             ctx.scene.set_status(held.id, "given")
             return SkillResult(True, f"handed over {held.id} ({held.label})")
