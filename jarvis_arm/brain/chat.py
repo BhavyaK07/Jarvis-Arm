@@ -140,7 +140,8 @@ class GroqChat:
 class OfflineChat:
     """No-network stand-in: physical-sounding requests become tasks."""
 
-    _ARM = re.compile(r"\b(pick|grab|take|get|put|place|move|drop|scan|look|see|home|open|close|gripper|hand)\b", re.I)
+    _ARM = re.compile(r"\b(pick|grab|take|get|put|place|move|drop|scan|look|see|home|open|close|gripper|hand|"
+                      r"give|bring|fetch|pass)\b", re.I)
 
     def respond(self, text: str) -> ChatTurn:
         if self._ARM.search(text):

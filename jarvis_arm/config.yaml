@@ -39,8 +39,16 @@ chat:
 
 agent:
   model: gemini-robotics-er-2-preview   # ER 1.5/1.6 are deprecated
-  max_calls: 15
-  max_retries_per_step: 2
+  max_calls: 15                # skill calls per task; the TaskRunner aborts beyond this
+  max_retries_per_step: 2      # identical failing call is refused after this many failures
+  api_version: v1beta          # ER 2 is only served via the Interactions API on v1beta
+  thinking_level: low          # planning is easy; low keeps each turn ~2 s
+  temperature: 0.3
+  timeout_s: 20                # a normal turn takes ~2 s
+  retries: 1
+  max_turns: 25                # model round-trips per task (a safety net beyond max_calls)
+  send_frames: true            # attach the scan-pose camera frame to scan/find results
+  frame_max_side_px: 768
 
 # Open-vocabulary grounding (perception/grounding.py). ER 2 is only reachable
 # through the Interactions API on v1beta (generateContent on v1 returns 404).
@@ -87,6 +95,12 @@ joints:
 gripper:
   open_deg: 90
   closed_deg: 0
+  pregrasp_deg: 70           # 60 mm between pads, moving finger raised clear while descending (sim-measured)
+  held_min_deg: 4            # stalled above this after closing => holding something
+
+# "Give me X": the arm holds X out at this fixed spot and waits for you to take it
+# (say "got it", or just pull). It never reaches toward your hand.
+handover: {x: 0.26, y: 0.0, z: 0.15, pitch_deg: -45, speed_dps: 30, timeout_s: 30, tug_load_pct: 12}
 
 # Named poses in joint degrees (order = joints above, excluding gripper).
 # Chosen in the SO-101 sim: home = folded, collision-free, clear of the workspace;

@@ -97,7 +97,7 @@ def test_wrist_camera_sees_all_objects_from_scan(world, cfg):
 
 def test_pixel_to_table_error_is_height_bias(world, cfg):
     """Projecting an object's CENTRE pixel onto the table plane overshoots by
-    about half_height * tan(view angle). Documented in docs/sim_guide.md."""
+    about half_height * tan(view angle). Documented in notes/sim_guide.md."""
     _pose(world, cfg, "scan")
     img = render_once(world)
     truth = {o.label: o for o in cfg.sim.objects}

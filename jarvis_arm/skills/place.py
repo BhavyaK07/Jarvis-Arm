@@ -4,6 +4,7 @@ from __future__ import annotations
 from pydantic import BaseModel, Field, model_validator
 
 from ..arm.safety import SafetyViolation, check_workspace
+from . import manipulation
 from .context import SkillContext
 from .registry import SkillRegistry, SkillResult
 
@@ -36,6 +37,7 @@ def register(reg: SkillRegistry) -> None:
                 return SkillResult(False, "cannot place an object on itself")
             x, y, where = tgt.x, tgt.y, f"{tgt.id} ({tgt.label})"
         else:
+            tgt = None
             loc = ctx.cfg.locations.get(args.location)
             if loc is None:
                 return SkillResult(False, f"unknown location '{args.location}'; known: {sorted(ctx.cfg.locations)}")
@@ -45,7 +47,7 @@ def register(reg: SkillRegistry) -> None:
         except SafetyViolation as e:
             return SkillResult(False, f"place refused: {e}")
         if not ctx.simulated:
-            return SkillResult(False, "place not implemented on this backend yet (needs IK); works in --offline mock mode")
+            return manipulation.place(ctx, held, x, y, tgt, where)
 
         # (simulated move above target + descend)
         ctx.sim_world.release(x, y)

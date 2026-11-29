@@ -55,8 +55,16 @@ class ChatCfg(BaseModel):
 
 class AgentCfg(BaseModel):
     model: str = "gemini-robotics-er-2-preview"
-    max_calls: int = Field(15, ge=1)
+    max_calls: int = Field(15, ge=1)                 # skill calls per task (TaskRunner budget)
     max_retries_per_step: int = Field(2, ge=0)
+    api_version: str = "v1beta"                      # ER 2 is only served on v1beta
+    thinking_level: Literal["minimal", "low", "medium", "high"] = "low"
+    temperature: float = Field(0.3, ge=0, le=2)
+    timeout_s: float = 20
+    retries: int = Field(1, ge=0)                    # extra attempts on 429/5xx/timeouts
+    max_turns: int = Field(25, ge=1)                 # model round-trips per task (incl. rejected calls)
+    send_frames: bool = True                         # attach the camera frame to scan/find results
+    frame_max_side_px: int = Field(768, ge=256)
 
 
 class GroundingCfg(BaseModel):
@@ -107,6 +115,20 @@ class JointCfg(BaseModel):
 class GripperCfg(BaseModel):
     open_deg: float = 90
     closed_deg: float = 0
+    pregrasp_deg: float = 70      # opening used to bracket an object (60 mm between the SO-101 pads)
+    held_min_deg: float = 4       # closed but stalled above this angle => something is in the jaws
+
+
+class HandoverCfg(BaseModel):
+    """Where the arm holds an object out for you. The arm never moves toward a
+    detected hand: it goes to this fixed pose and waits for you to take it."""
+    x: float = 0.26
+    y: float = 0.0
+    z: float = 0.15
+    pitch_deg: float = -45
+    speed_dps: float = 30
+    timeout_s: float = 30
+    tug_load_pct: float = 12      # arm-joint load change that counts as "you pulled it"
 
 
 class WorkspaceCfg(BaseModel):
@@ -161,6 +183,7 @@ class Config(BaseModel):
     gripper: GripperCfg = GripperCfg()
     named_poses: dict[str, list[float]] = {}
     locations: dict[str, tuple[float, float]] = {}
+    handover: HandoverCfg = HandoverCfg()
     workspace: WorkspaceCfg = WorkspaceCfg()
     sim: SimCfg = SimCfg()
 

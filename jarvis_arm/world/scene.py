@@ -8,7 +8,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Literal
 
-Status = Literal["on_table", "held", "placed", "missing"]
+Status = Literal["on_table", "held", "placed", "missing", "given"]
 
 
 @dataclass
@@ -20,6 +20,8 @@ class SceneObject:
     confidence: float
     last_seen: float = field(default_factory=time.time)
     status: Status = "on_table"
+    height: float | None = None                         # metres, once measured (ToF during pick)
+    width: float | None = None                          # metres, from the bounding box (an over-estimate)
     aliases: list[str] = field(default_factory=list)   # other names the model used
 
     def summary(self) -> dict:
@@ -57,7 +59,8 @@ class Scene:
         self._lock = threading.Lock()
         self.merge_radius_m = merge_radius_m
 
-    def observe(self, label: str, x: float, y: float, confidence: float) -> SceneObject:
+    def observe(self, label: str, x: float, y: float, confidence: float,
+                width: float | None = None) -> SceneObject:
         with self._lock:
             best, best_d = None, self.merge_radius_m
             for o in self._objs.values():
@@ -71,9 +74,11 @@ class Scene:
                 best.status = "on_table" if best.status == "missing" else best.status
                 if label != best.label and label not in best.aliases:
                     best.aliases.append(label)
+                if width is not None:
+                    best.width = width
                 return best
             oid = f"obj{next(self._ids)}"
-            o = SceneObject(oid, label, x, y, confidence)
+            o = SceneObject(oid, label, x, y, confidence, width=width)
             self._objs[oid] = o
             return o
 

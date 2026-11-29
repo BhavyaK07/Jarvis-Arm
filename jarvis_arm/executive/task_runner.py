@@ -68,16 +68,25 @@ class TaskRunner:
     def provide_answer(self, text: str) -> None:
         self._answers.put(text)
 
-    def ask(self, question: str) -> str | None:
+    POLL_FIRED = "<poll>"
+
+    def ask(self, question: str, poll: Callable[[], bool] | None = None,
+            timeout_s: float | None = None, speak: bool = True) -> str | None:
+        """Say `question` and wait for the next utterance. Returns the answer,
+        POLL_FIRED if `poll()` became true first (e.g. the user tugged the object),
+        or None on timeout / cancel."""
         while not self._answers.empty():
             self._answers.get_nowait()
-        self.ctx.say(question)
+        if speak:
+            self.ctx.say(question)
         self._awaiting.set()
         try:
-            deadline = time.monotonic() + self.answer_timeout_s
+            deadline = time.monotonic() + (timeout_s or self.answer_timeout_s)
             while time.monotonic() < deadline and not self._cancel.is_set():
+                if poll is not None and poll():
+                    return self.POLL_FIRED
                 try:
-                    return self._answers.get(timeout=0.2)
+                    return self._answers.get(timeout=0.1)
                 except queue.Empty:
                     continue
             return None

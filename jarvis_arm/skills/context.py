@@ -24,7 +24,8 @@ class SkillContext:
     grounder: Grounder
     scene: Scene
     say: Callable[[str], None]
-    ask_user: Callable[[str], "str | None"]
+    # ask_user(question, poll=None, timeout_s=None, speak=True) -> answer | "<poll>" | None
+    ask_user: Callable[..., "str | None"]
     # (u, v) -> table (x, y) at the CURRENT arm pose. None until the camera is
     # calibrated and FK exists (hardware) - skills must report that clearly.
     pixel_to_table: PixelToTable | None = None

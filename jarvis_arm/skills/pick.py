@@ -1,15 +1,15 @@
 """Pick an object by scene id.
 
-Real sequence (TODO, needs IK + calibration + tracker):
-  open -> hover above (x, y) -> track/align -> descend until ToF < threshold
-  -> close -> lift -> ToF confirms object -> mark held.
-In mock mode the grasp is simulated against MockWorld, including the ToF check,
-so the agent sees realistic failures (stale positions -> "ToF shows no object").
+Sim / hardware: the physical sequence in manipulation.pick (hover, look again,
+ToF height, descend, close, verify by jaw angle, lift, verify again).
+Mock mode: simulated against MockWorld, including the ToF check, so the agent
+sees realistic failures (stale positions -> "ToF shows no object").
 """
 from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from . import manipulation
 from .context import SkillContext
 from .registry import SkillRegistry, SkillResult
 
@@ -31,7 +31,7 @@ def register(reg: SkillRegistry) -> None:
         if obj.status not in ("on_table", "placed"):
             return SkillResult(False, f"{obj.id} is {obj.status}; rescan")
         if not ctx.simulated:
-            return SkillResult(False, "pick not implemented on this backend yet (needs IK); works in --offline mock mode")
+            return manipulation.pick(ctx, obj)
 
         r = ctx.controller.set_gripper(ctx.cfg.gripper.open_deg)
         if not r.ok:

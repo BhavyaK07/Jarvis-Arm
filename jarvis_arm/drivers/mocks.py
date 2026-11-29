@@ -132,7 +132,7 @@ class LinearProjection:
     def to_pixel(self, x: float, y: float) -> tuple[float, float]:
         return self.w / 2 - (y - self.y0) / self.s, self.h / 2 - (x - self.x0) / self.s
 
-    def to_table(self, u: float, v: float) -> tuple[float, float] | None:
+    def to_table(self, u: float, v: float, z: float | None = None) -> tuple[float, float] | None:
         if not (0 <= u < self.w and 0 <= v < self.h):
             return None
         return self.x0 - (v - self.h / 2) * self.s, self.y0 - (u - self.w / 2) * self.s

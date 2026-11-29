@@ -10,3 +10,6 @@ calib/*.local.*
 *.egg-info/
 .pytest_cache/
 third_party/
+
+# local-only notes and guides (not pushed)
+notes/

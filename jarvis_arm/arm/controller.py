@@ -17,18 +17,21 @@ from typing import Callable
 
 from ..config import Config
 from ..drivers.servo_bus import ServoBus, ServoTelemetry
-from .kinematics import JointMap
-from .safety import SafetyViolation, check_joint_targets
+from .kinematics import ARM_JOINTS, JointMap, Kinematics, Unreachable
+from .safety import SafetyViolation, check_joint_targets, check_workspace
 
 log = logging.getLogger(__name__)
 
 POSITION_TOL_DEG = 2.0
+STALL_PROGRESS_DEG = 0.5   # stall guard: a joint must gain this much ...
+STALL_WINDOW_S = 0.3       # ... within this window, or it counts as blocked
 
 
 @dataclass
 class MoveResult:
     ok: bool
     reason: str = ""
+    contact: bool = False      # stopped early by a guarded move
 
 
 class ArmController:
@@ -36,6 +39,7 @@ class ArmController:
         self.bus = bus
         self.cfg = cfg
         self.jm = JointMap(cfg.joints)
+        self.kin = Kinematics(cfg.joints)
         self._joints = {j.name: j for j in cfg.joints}
         self._cmds: queue.Queue[tuple[Callable[[ServoBus], object], Future]] = queue.Queue()
         self._halt_req = threading.Event()
@@ -119,7 +123,18 @@ class ArmController:
 
     # -------------------------------------------------------------- motion
     def move_joints(self, targets_deg: dict[str, float], speed_dps: float | None = None,
-                    wait: bool = True, timeout_s: float = 15.0) -> MoveResult:
+                    wait: bool = True, timeout_s: float = 15.0,
+                    guard_load_pct: dict[str, float] | None = None,
+                    stall_guard: bool = False) -> MoveResult:
+        """Move joints to targets (degrees).
+
+        Guarded moves stop at the first sign of contact and report it (instead
+        of pushing until the overload watchdog halts the whole arm):
+          guard_load_pct={joint: pct}: that joint's load changed by > pct since
+              the move started. Good for the gripper joint (a finger landing on
+              something shoves it); arm joints also feel gravity change with pose.
+          stall_guard: some joint stopped making progress toward its target while
+              still short of it, i.e. something is blocking it. Immune to gravity."""
         if self.halted:
             return MoveResult(False, f"arm halted ({self._halt_reason}); say 'resume' first")
         try:
@@ -133,9 +148,13 @@ class ArmController:
         except Exception as e:  # noqa: BLE001
             if self.halted:
                 return MoveResult(False, f"halted ({self._halt_reason})")
-            return MoveResult(False, f"bus error: {e}")
+            return MoveResult(False, f"bus error: {type(e).__name__}: {e}")
         if not wait:
             return MoveResult(True)
+        guard = guard_load_pct or {}
+        baseline = {n: t.load_pct for n, t in self.telemetry().items() if n in guard}
+        start_pos = self.joint_positions()
+        progress = {n: (abs(start_pos[n] - d), time.monotonic()) for n, d in targets_deg.items()}
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             if self.halted:
@@ -143,14 +162,67 @@ class ArmController:
             pos = self.joint_positions()
             if all(abs(pos[n] - d) <= POSITION_TOL_DEG for n, d in targets_deg.items()):
                 return MoveResult(True)
+            if guard:
+                for n, t in self.telemetry().items():
+                    if n in baseline and abs(t.load_pct - baseline[n]) > guard[n]:
+                        self._stop_here()
+                        return MoveResult(False, f"contact: {n} load changed "
+                                                 f"{t.load_pct - baseline[n]:+.0f}% (bumped into something)",
+                                          contact=True)
+            if stall_guard:
+                now = time.monotonic()
+                for n, d in targets_deg.items():
+                    err = abs(pos[n] - d)
+                    best, since = progress[n]
+                    if err < best - STALL_PROGRESS_DEG or err <= POSITION_TOL_DEG:
+                        progress[n] = (min(err, best), now)
+                    elif now - since > STALL_WINDOW_S:
+                        self._stop_here()
+                        return MoveResult(False, f"contact: {n} stalled {err:.1f} deg short of its target "
+                                                 f"(blocked by something)", contact=True)
             time.sleep(0.02)
         return MoveResult(False, "move timed out (blocked or stalled?)")
+
+    def _stop_here(self) -> None:
+        """Freeze the arm at its present position (not a halt: motion can continue)."""
+        try:
+            self._submit(lambda b: b.sync_write_goals(b.read_positions(self.jm.ids), 0)).result(timeout=1)
+        except Exception:  # noqa: BLE001
+            self.halt("could not stop after contact")
 
     def move_to_named(self, pose: str, **kw) -> MoveResult:
         vals = self.cfg.named_poses.get(pose)
         if vals is None:
             return MoveResult(False, f"unknown pose '{pose}'; known: {sorted(self.cfg.named_poses)}")
         return self.move_joints(dict(zip([j.name for j in self.cfg.arm_joints], vals)), **kw)
+
+    def tool_pose(self, tool: str = "tip") -> tuple[list[float], list[float]]:
+        """Current tool-point position (m) and approach direction, from FK."""
+        q = self.joint_positions()
+        p, a = self.kin.fk([q[n] for n in ARM_JOINTS], tool)
+        return p.tolist(), a.tolist()
+
+    def move_tool(self, x: float, y: float, z: float, pitch_deg: float | None = None,
+                  roll_deg: float = 0.0, tool: str = "tip", **kw) -> MoveResult:
+        """Put a tool point ("tip", "grasp" = between the jaws, "tof") at (x, y, z) in
+        the base frame. pitch_deg=None picks
+        the steepest reachable approach (-90 = straight down). Safety (workspace)
+        first, then IK; unreachable targets are refused, never scaled. Joints move
+        together in joint space (the tip path is curved; keep moves short near objects)."""
+        try:
+            check_workspace(x, y, z, self.cfg.workspace)
+        except SafetyViolation as e:
+            return MoveResult(False, f"refused: {e}")
+        q = self.joint_positions()
+        try:
+            seed = [q[n] for n in ARM_JOINTS]
+            if pitch_deg is None:
+                sol, _ = self.kin.ik_steepest(x, y, z, roll_deg, seed_deg=seed, tool=tool)
+            else:
+                sol = self.kin.ik(x, y, z, pitch_deg, roll_deg, seed_deg=seed, tool=tool)
+        except Unreachable as e:
+            return MoveResult(False, f"unreachable: {e}")
+        return self.move_joints(dict(zip(ARM_JOINTS, sol.q_deg)), **kw)
 
     def set_gripper(self, deg: float, **kw) -> MoveResult:
         return self.move_joints({"gripper": deg}, **kw)

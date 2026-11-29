@@ -235,6 +235,13 @@ def _retryable(e: Exception) -> bool:
     return s == 429 or s >= 500
 
 
+def http_options(api_version: str) -> dict[str, Any]:
+    """SDK retries OFF (attempts=1): left on, it retries 429/5xx/timeouts up to
+    5 times with up to 60 s between tries, stalling a task for minutes (seen
+    live 2026-11-28). We retry ourselves, briefly and visibly."""
+    return {"api_version": api_version, "retry_options": {"attempts": 1}}
+
+
 class GeminiGrounder:
     def __init__(self, cfg: GroundingCfg, api_key: str | None, log_dir: str | Path = "logs/grounding",
                  client: Any | None = None):
@@ -242,7 +249,7 @@ class GeminiGrounder:
             if not api_key:
                 raise GroundingError("GEMINI_API_KEY not set")
             from google import genai  # vision extra
-            client = genai.Client(api_key=api_key, http_options={"api_version": cfg.api_version})
+            client = genai.Client(api_key=api_key, http_options=http_options(cfg.api_version))
         self.client = client
         self.cfg = cfg
         self.log = GroundingLog(log_dir, cfg.log_images)

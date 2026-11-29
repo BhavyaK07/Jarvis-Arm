@@ -10,7 +10,7 @@ drivers/ (controller, skills, task runner, agent) runs unchanged on physics:
     SimWorld.pixel_to_table    the REAL ray/table-plane math, fed with the sim's
                                exact camera pose + intrinsics
 
-See docs/sim_guide.md for how it works.
+See notes/sim_guide.md for how it works.
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ if sys.platform == "darwin":
 import mujoco
 import numpy as np
 
-from ..arm.kinematics import DEG_PER_TICK, JointMap
+from ..arm.kinematics import CAMERA_IN_GRIPPER, DEG_PER_TICK, TOF_IN_GRIPPER, JointMap
 from ..config import Config, SimCfg, SimObjectCfg
 from ..perception.calibration import Intrinsics, pixel_to_table
 from ..perception.grounding import ALL_OBJECTS, Detection
@@ -45,8 +45,7 @@ OBJECT_GEOM_GROUP = 0          # table + objects; the robot's collision meshes a
 # mount, looking along the approach axis (gripper -Z), image-up = +Y (jaws at
 # the bottom of the image). Identity orientation because MuJoCo cameras look
 # along their own -Z with +Y up.
-WRIST_CAM_POS = (0.0025, 0.067, -0.021)   # just in front of the lens
-PALM_OFFSET_M = 0.03           # ToF sits this far along the approach axis from the gripper origin
+WRIST_CAM_POS = CAMERA_IN_GRIPPER   # just in front of the lens (shared with arm/kinematics.py)
 
 
 def _lookat_quat(pos, target, up=(0, 0, 1)) -> np.ndarray:
@@ -81,6 +80,14 @@ def build_model(cfg: Config) -> mujoco.MjModel:
                 pos=[0, 0, tz], rgba=[0.66, 0.55, 0.42, 1], group=OBJECT_GEOM_GROUP,
                 friction=[1.0, 0.005, 0.0001])
 
+    _add_finger_pads(spec)
+    # Grasping: the no-slip solver + elliptic friction cone keep held objects from
+    # creeping out; capping the gripper's squeeze (like setting the real servo's
+    # torque limit to ~35%) avoids deep contact penetration. Tuned so a 3 cm block
+    # and a 5 cm cup both lift cleanly and the jaw stalls at a readable angle.
+    spec.option.noslip_iterations = 10
+    spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
+    spec.actuator("gripper").forcerange = [-GRIPPER_FORCE_NM, GRIPPER_FORCE_NM]
     spec.body("gripper").add_camera(name=WRIST_CAM, pos=list(WRIST_CAM_POS), quat=[1, 0, 0, 0],
                                     fovy=sc.camera_fovy_deg)
     ov_pos, ov_target = [0.62, -0.42, 0.42], [0.18, 0.0, 0.08]
@@ -95,6 +102,29 @@ def build_model(cfg: Config) -> mujoco.MjModel:
         b.add_geom(name=f"sim_obj{i}_geom", type=shapes[o.shape], size=size, rgba=list(o.rgba),
                    mass=o.mass, group=OBJECT_GEOM_GROUP, friction=[1.2, 0.01, 0.001], condim=4)
     return spec.compile()
+
+
+# Finger collision pads. MuJoCo collides meshes as their CONVEX HULLS; the fixed
+# jaw's hull fills the gap between the fingers, so objects "phase" into it and
+# nothing can be grasped. Standard fix: switch off the jaw meshes' collisions and
+# give each finger a thin box pad matching its inner face (measured from the
+# meshes). Numbers are in each body's own frame.
+#   fixed finger (gripper body): inner face at x = -0.0105, z from -0.058 to -0.104
+#   moving finger (jaw body, joint at 0): inner face at x_jaw = -0.0083
+FIXED_PAD = dict(pos=[-0.0135, 0.0, -0.081], size=[0.003, 0.009, 0.023])
+MOVING_PAD = dict(pos=[-0.0053, -0.0576, 0.0188], size=[0.003, 0.023, 0.009])
+PAD_FRICTION = [1.5, 0.02, 0.002]
+GRIPPER_FORCE_NM = 1.0
+
+
+def _add_finger_pads(spec: "mujoco.MjSpec") -> None:
+    for body, pad in (("gripper", FIXED_PAD), ("moving_jaw_so101_v1", MOVING_PAD)):
+        b = spec.body(body)
+        for g in b.geoms:
+            if g.type == mujoco.mjtGeom.mjGEOM_MESH and g.contype:
+                g.contype = g.conaffinity = 0
+        b.add_geom(name=f"{body}_pad", type=mujoco.mjtGeom.mjGEOM_BOX, group=3,
+                   friction=PAD_FRICTION, condim=4, solref=[0.006, 1], rgba=[0.9, 0.3, 0.9, 0.6], **pad)
 
 
 # --------------------------------------------------------------------- world
@@ -200,8 +230,10 @@ class SimWorld:
             T[:3, :3], T[:3, 3] = R, c.xpos
             return T
 
-    def pixel_to_table(self, u: float, v: float) -> tuple[float, float] | None:
-        return pixel_to_table(u, v, self.intrinsics(), self.camera_pose_cv(), self.cfg.workspace.table_z_m)
+    def pixel_to_table(self, u: float, v: float, z: float | None = None) -> tuple[float, float] | None:
+        """Pixel -> (x, y) on the horizontal plane at height z (default: the table)."""
+        return pixel_to_table(u, v, self.intrinsics(), self.camera_pose_cv(),
+                              self.cfg.workspace.table_z_m if z is None else z)
 
     # ------------------------------------------------------------ queries
     def object_states(self) -> list[dict]:
@@ -367,8 +399,8 @@ def render_once(world: SimWorld, cam: str = WRIST_CAM, width: int | None = None,
 
 # ------------------------------------------------------------------------ ToF
 class SimToF:
-    """VL53L1X stand-in: ray from the palm along the approach axis (gripper -Z),
-    hitting only table/objects (not the robot's own jaws)."""
+    """VL53L1X stand-in: ray from the palm (TOF_IN_GRIPPER, between the jaws) along
+    the approach axis (gripper -Z), hitting only table/objects, not the robot itself."""
 
     MAX_RANGE_MM = 1300   # VL53L1X short-distance mode
 
@@ -380,7 +412,7 @@ class SimToF:
         with self.w.lock:
             R = self.w.data.xmat[self.gripper].reshape(3, 3)
             approach = -R[:, 2]
-            origin = self.w.data.xpos[self.gripper] + PALM_OFFSET_M * approach
+            origin = self.w.data.xpos[self.gripper] + R @ np.array(TOF_IN_GRIPPER)
         dist, _ = self.w.ray_m(origin, approach)
         if dist < 0 or dist * 1000 > self.MAX_RANGE_MM:
             return None
@@ -416,7 +448,7 @@ class SimGrounder:
                 continue
             # occlusion: first thing the ray from the camera hits must be this object
             ray = o["pos"] - T[:3, 3]
-            dist, geom = self.w.ray_m(T[:3, 3], ray, groups=(OBJECT_GEOM_GROUP, 3))
+            dist, geom = self.w.ray_m(T[:3, 3], ray, groups=(OBJECT_GEOM_GROUP, 2))   # 2 = robot visual meshes
             if geom >= 0 and self.w.model.geom_bodyid[geom] != o["body"] and dist < np.linalg.norm(ray) - 1e-3:
                 continue
             box = None

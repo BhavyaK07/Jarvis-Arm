@@ -1,7 +1,8 @@
 """Entry point.
 
     python -m jarvis_arm --text --offline     # no mic, no keys, mock arm
-    python -m jarvis_arm --text               # type, but real Groq chat/TTS
+    python -m jarvis_arm --text               # type, but real Groq chat/TTS + Gemini agent
+    python -m jarvis_arm --sim --text         # MuJoCo arm; --agent scripted for the offline planner
     python -m jarvis_arm                      # full voice (mock arm by default)
     python -m jarvis_arm --hardware           # real servo bus (after bring-up!)
 """
@@ -21,7 +22,7 @@ from dotenv import load_dotenv
 
 from .arm.controller import ArmController
 from .arm.safety import is_stop_command
-from .brain.agent import GeminiAgent, ScriptedAgent, TaskAgent, TaskResult
+from .brain.agent import GeminiAgent, ScriptedAgent, TaskAgent, TaskResult, encode_jpeg
 from .brain.chat import GroqChat, OfflineChat
 from .brain.tts import Speaker
 from .brain.voice import MicInput, TextInput, VoiceInput
@@ -63,8 +64,26 @@ def setup_logging(cfg: Config, verbose: bool) -> None:
     root.handlers[:] = [fh, ch]
 
 
+def build_agent(cfg: Config, choice: str, *, offline: bool, api_key: str | None,
+                scene: Scene, camera) -> TaskAgent:
+    """auto = Gemini when online with a key, else the offline scripted planner."""
+    if choice == "scripted" or (choice == "auto" and (offline or not api_key)):
+        if choice == "auto" and not offline:
+            log.warning("GEMINI_API_KEY missing: using the offline scripted agent")
+        return ScriptedAgent(list(cfg.locations))
+    if offline:
+        raise SystemExit("--agent gemini needs the network; drop --offline")
+
+    def frame() -> bytes | None:
+        f = camera.latest()
+        return encode_jpeg(f.image, cfg.agent.frame_max_side_px) if f is not None else None
+
+    return GeminiAgent(cfg.agent, api_key, scene=scene.summary, frame=frame,
+                       locations=list(cfg.locations), log_dir=cfg.logging.dir)
+
+
 def build_app(cfg: Config, *, text: bool, offline: bool, tts: bool = True,
-              gemini_vision: bool = False, viewer: bool = False) -> App:
+              gemini_vision: bool = False, viewer: bool = False, agent_choice: str = "auto") -> App:
     """Construct and start everything. cfg.mode picks mock / sim / hardware drivers."""
     keys = {k: os.getenv(k) for k in ("GROQ_API_KEY", "GEMINI_API_KEY", "ELEVENLABS_API_KEY")}
     keys["ELEVENLABS_API_KEY"] = keys["ELEVENLABS_API_KEY"] or os.getenv("ELEVENLAB_API_KEY")  # legacy name
@@ -119,13 +138,6 @@ def build_app(cfg: Config, *, text: bool, offline: bool, tts: bool = True,
     else:
         chat = GroqChat(cfg.chat, keys["GROQ_API_KEY"])
 
-    agent: TaskAgent
-    if offline or cfg.mode in ("mock", "sim"):
-        # TODO(step 5): use GeminiAgent here too once it exists.
-        agent = ScriptedAgent(list(cfg.locations))
-    else:
-        agent = GeminiAgent(cfg.agent.model, keys["GEMINI_API_KEY"])
-
     scene = Scene()
     ctx = SkillContext(
         cfg=cfg, controller=controller, camera=camera, tof=tof, grounder=grounder,
@@ -133,6 +145,8 @@ def build_app(cfg: Config, *, text: bool, offline: bool, tts: bool = True,
         pixel_to_table=pixel_to_table,
         sim_world=sim_world,
     )
+    agent = build_agent(cfg, agent_choice, offline=offline, api_key=keys["GEMINI_API_KEY"],
+                        scene=scene, camera=camera)
     runner = TaskRunner(agent, build_registry(), ctx, cfg.agent, cfg.logging.dir)
 
     if text or cfg.voice.input == "text":
@@ -212,6 +226,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="with --sim: live 3D window (macOS: start with `mjpython -m jarvis_arm ...`)")
     p.add_argument("--gemini-vision", action="store_true",
                    help="use Gemini Robotics-ER for grounding (default in hardware mode; sim/mock use ground truth)")
+    p.add_argument("--agent", choices=["auto", "gemini", "scripted"], default="auto",
+                   help="task planner: gemini (ER 2), scripted (offline rules); auto = gemini if a key is set")
     p.add_argument("--no-tts", action="store_true", help="print replies only")
     p.add_argument("-v", "--verbose", action="store_true")
     a = p.parse_args(argv)
@@ -227,7 +243,7 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging(cfg, a.verbose)
 
     app = build_app(cfg, text=a.text, offline=a.offline, tts=not a.no_tts,
-                    gemini_vision=a.gemini_vision, viewer=a.viewer)
+                    gemini_vision=a.gemini_vision, viewer=a.viewer, agent_choice=a.agent)
     try:
         run(app)
     except KeyboardInterrupt:

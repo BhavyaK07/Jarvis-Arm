@@ -31,6 +31,19 @@ def _fresh_frame(ctx: SkillContext):
     return None
 
 
+def _box_width(ctx: SkillContext, d) -> float | None:
+    """Rough object width (m) from its bounding box projected onto the table.
+    Over-estimates (the box includes the sides) - fine for keeping clear of it."""
+    if not d.box_px:
+        return None
+    x1, y1, x2, y2 = d.box_px
+    c = [ctx.pixel_to_table(u, v) for u, v in ((x1, y1), (x2, y1), (x1, y2))]
+    if not all(c):
+        return None
+    return round(min(((c[0][0] - c[1][0]) ** 2 + (c[0][1] - c[1][1]) ** 2) ** 0.5,
+                     ((c[0][0] - c[2][0]) ** 2 + (c[0][1] - c[2][1]) ** 2) ** 0.5), 3)
+
+
 def _look(ctx: SkillContext, query: str):
     """Go to scan pose, ground `query`, update the scene. Returns (objects, error)."""
     r = ctx.controller.move_to_named("scan")
@@ -42,7 +55,7 @@ def _look(ctx: SkillContext, query: str):
     if ctx.pixel_to_table is None:
         return None, "camera not calibrated: cannot convert pixels to table positions"
     try:
-        detections = ctx.grounder.ground(frame.image, query)
+        detections = ctx.grounder.ground(frame.image, query, boxes=True)
     except GroundingError as e:
         return None, f"vision failed: {e}"
     found, skipped = [], 0
@@ -51,7 +64,7 @@ def _look(ctx: SkillContext, query: str):
         if xy is None:
             skipped += 1
             continue
-        found.append(ctx.scene.observe(d.label, xy[0], xy[1], d.confidence))
+        found.append(ctx.scene.observe(d.label, xy[0], xy[1], d.confidence, width=_box_width(ctx, d)))
     return (found, skipped), None
 
 

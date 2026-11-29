@@ -29,9 +29,8 @@ Try: `what do you see`, `put the red cup in the bowl`, `pick up the green block`
 ```bash
 pip install -e '.[sim]' && python -m jarvis_arm.tools.fetch_so101_model
 python -m jarvis_arm --sim --text --offline         # whole robot on MuJoCo physics
+python -m jarvis_arm --sim --text                   # + Gemini task agent ("clear the table")
 ```
-
-See [docs/sim_guide.md](docs/sim_guide.md) for how it works and exercises.
 
 ## With cloud APIs / voice
 
@@ -75,10 +74,12 @@ The LLMs never output joint angles or coordinates. Every skill returns a structu
 | Voice front-end (wake word, VAD, Groq Whisper), Groq chat with `do_task`, TTS chain | ported, smoke-tested |
 | `ScriptedAgent` (offline, rule-based) | working on mocks |
 | `GeminiGrounder` (step 4): Robotics-ER 2 points/boxes, retries, per-call logs; `tools/ground_demo.py` | working, tested on synthetic images; real desk photos pending |
-| `GeminiAgent` (step 5) | stub |
 | `FeetechServoBus` | written from the STS3215 control table, **untested on hardware** |
-| MuJoCo sim backend (`--sim`): physics servo bus, rendered wrist camera, ToF ray, ground-truth grounder; see [docs/sim_guide.md](docs/sim_guide.md) | working, tested |
-| SO-101 FK/IK, camera calibration, tracker, VL53L1X driver | TODO |
+| MuJoCo sim backend (`--sim`): physics servo bus, rendered wrist camera, ToF ray, ground-truth grounder | working, tested |
+| SO-101 FK (exact vs MuJoCo) + numerical IK (refuses unreachable), `ArmController.move_tool` | working, tested |
+| Pick / place / handover ("give me X") on sim physics: re-look, ToF height, guarded approach, jaw-sweep planning | working in sim, tested |
+| `GeminiAgent` (step 5): open-ended tasks on Robotics-ER 2, one skill per turn, `finish` tool, frames with scan results; `--agent auto/gemini/scripted` | working in sim, tested (fake API) + live runs |
+| Camera calibration on hardware, object yaw, VL53L1X driver | TODO |
 
 ## Config
 
