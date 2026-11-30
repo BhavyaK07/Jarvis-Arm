@@ -104,10 +104,14 @@ gripper:
 handover: {x: 0.26, y: 0.0, z: 0.15, pitch_deg: -45, speed_dps: 30, timeout_s: 30, tug_load_pct: 12}
 
 # Named poses in joint degrees (order = joints above, excluding gripper).
-# Chosen in the SO-101 sim: home = folded, collision-free, clear of the workspace;
+# Chosen in the SO-101 sim. home = folded UP over the base: forearm, gripper and
+# fingers stay >= 11 cm above the table and within 11 cm of the base, and the move
+# to `scan` never dips below 12.5 cm over the table (the old [0,-80,60,90,0] hung
+# the fingertips 5 cm up at 13 cm out and knocked tall objects there: eval,
+# 2026-11-30). Gravity load at home <= 10%.
 # scan = wrist camera ~20 cm up, tilted 25 deg, looking at (0.22, 0.0).
 named_poses:
-  home: [0, -80, 60, 90, 0]
+  home: [0, -80, 10, -15, 0]
   scan: [0, -25, 5, 85, 90]
 
 # Named drop-off spots on the table, base frame metres [x, y]. +y = robot's left.

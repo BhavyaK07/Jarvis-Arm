@@ -116,3 +116,15 @@ def test_one_trial_runs_end_to_end(tmp_path):
     assert "error" not in rec, rec.get("error")
     assert {"ok", "claimed_ok", "truth", "steps", "scene", "task"} <= rec.keys()
     assert rec["skill_calls"] > 0
+
+
+def test_triangulate_two_views():
+    from jarvis_arm.perception.triangulate import triangulate
+    centre = np.array([0.2, 0.05, 0.045])
+    cam1, cam2 = np.array([0.0, 0.0, 0.25]), np.array([0.25, -0.1, 0.15])
+    ray = lambda cam: (tuple(cam), tuple(centre + 0.5 * (centre - cam)))     # noqa: E731
+    c = triangulate(ray(cam1), ray(cam2))
+    assert np.allclose(c.point, centre, atol=1e-6) and c.gap_m < 1e-6
+    assert triangulate(ray(cam1), ray(cam1)) is None                     # same view: no depth
+    moved = (tuple(cam2), tuple(centre + [0.03, 0, 0] + 0.5 * (centre + [0.03, 0, 0] - cam2)))
+    assert triangulate(ray(cam1), moved) is None                         # object moved between looks

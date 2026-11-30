@@ -23,12 +23,16 @@ class SceneObject:
     height: float | None = None                         # metres, once measured (ToF during pick)
     width: float | None = None                          # metres, from the bounding box (an over-estimate)
     aliases: list[str] = field(default_factory=list)   # other names the model used
+    # Viewing ray of the last scan/find sighting (two 3-D points, base frame): a
+    # second look from elsewhere triangulates the object's centre and height
+    # (perception/triangulate.py). Not shown to the planner.
+    ray: tuple | None = None
 
     def summary(self) -> dict:
         d = asdict(self)
         d["x"], d["y"] = round(self.x, 3), round(self.y, 3)
         d["age_s"] = round(time.time() - self.last_seen, 1)
-        del d["last_seen"]
+        del d["last_seen"], d["ray"]
         return d
 
 
@@ -60,7 +64,7 @@ class Scene:
         self.merge_radius_m = merge_radius_m
 
     def observe(self, label: str, x: float, y: float, confidence: float,
-                width: float | None = None) -> SceneObject:
+                width: float | None = None, ray: tuple | None = None) -> SceneObject:
         with self._lock:
             best, best_d = None, self.merge_radius_m
             for o in self._objs.values():
@@ -76,9 +80,11 @@ class Scene:
                     best.aliases.append(label)
                 if width is not None:
                     best.width = width
+                if ray is not None:
+                    best.ray = ray
                 return best
             oid = f"obj{next(self._ids)}"
-            o = SceneObject(oid, label, x, y, confidence, width=width)
+            o = SceneObject(oid, label, x, y, confidence, width=width, ray=ray)
             self._objs[oid] = o
             return o
 

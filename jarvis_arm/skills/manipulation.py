@@ -29,6 +29,7 @@ import numpy as np
 
 from ..arm.kinematics import ARM_JOINTS, GRASP_IN_GRIPPER
 from ..perception.grounding import ALL_OBJECTS
+from ..perception.triangulate import pixel_ray
 from ..world.scene import SceneObject, labels_compatible
 from .registry import SkillResult
 
@@ -171,7 +172,7 @@ class Approach:
         base can only be approached from a lower one."""
         kin = ctx.controller.kin
         low = max(z + 0.05, min_hover_z or 0.0)
-        hovers = [h for h in (hover_z, hover_z - 0.02, hover_z - 0.04) if h >= low] or [low]
+        hovers = [h for h in (hover_z, hover_z - 0.02, hover_z - 0.04) if h >= low] or [max(low, hover_z)]
         for p in kin.PITCH_LADDER:
             ap = cls(ctx, x, y, z, p)
             try:
@@ -289,17 +290,18 @@ def _relocate(ctx: "SkillContext", obj: SceneObject, x: float, y: float, z_plane
 
 
 def _look_around(ctx: "SkillContext", obj: SceneObject, x: float, y: float,
-                 z_plane: float) -> tuple[float, float] | None:
+                 z_plane: float) -> tuple[tuple[float, float] | None, tuple | None]:
     """Close-up look at EVERYTHING near the target: re-locate the target, and add
     its neighbours (with sizes) to the scene so the jaw can be steered clear of
-    them, even if nobody scanned the table first."""
+    them, even if nobody scanned the table first. Returns the target's (x, y) on
+    the plane at z_plane and its viewing ray (for triangulation), or (None, None)."""
     if ctx.pixel_to_table is None or (frame := _fresh_frame(ctx)) is None:
-        return None
+        return None, None
     try:
         dets = ctx.grounder.ground(frame.image, ALL_OBJECTS, boxes=True)
     except Exception as e:  # noqa: BLE001
         log.warning("look-around failed: %s", e)
-        return None
+        return None, None
     target, best_d, others = None, MAX_REFINE_SHIFT_M, []
     for d in dets:
         xy = ctx.pixel_to_table(*d.point_px, z_plane)
@@ -314,14 +316,15 @@ def _look_around(ctx: "SkillContext", obj: SceneObject, x: float, y: float,
         dist = math.hypot(xy[0] - x, xy[1] - y)
         if labels_compatible(d.label, obj.label) and dist < best_d:
             if target is not None:
-                others.append(target[1:])
-            target, best_d = (xy, d.label, xy, width), dist
+                others.append(target[1:4])
+            ray = pixel_ray(ctx.pixel_to_table, *d.point_px, _table(ctx))
+            target, best_d = (xy, d.label, xy, width, ray), dist
         else:
             others.append((d.label, xy, width))
     for label, xy, width in others:
         if math.hypot(xy[0] - x, xy[1] - y) > 0.02:      # don't add the target twice
             ctx.scene.observe(label, xy[0], xy[1], 1.0, width=width)
-    return target[0] if target else None
+    return (target[0], target[4]) if target else (None, None)
 
 
 def _tof_hit(ctx: "SkillContext") -> np.ndarray | None:
@@ -388,10 +391,14 @@ def pick(ctx: "SkillContext", obj: SceneObject) -> SkillResult:
 
     # 1. Look again from close up at everything nearby (height unknown yet:
     #    assume small), re-aim, and re-plan the wrist roll around the neighbours.
-    xy = _look_around(ctx, obj, x, y, table + PROBE_ABOVE_TABLE_M)
+    xy, _ray = _look_around(ctx, obj, x, y, table + PROBE_ABOVE_TABLE_M)
     if xy:
         x, y = xy
         ap.retarget(x, y)
+    # (Triangulating scan + close-up rays gives the true centre of tall objects
+    # - perception/triangulate.py, exact in sim - but using it to re-aim here made
+    # Fin-Ray cup grasps worse and didn't move the 50-trial rate: not wired in yet.
+    # See notes/HANDOFF.md, 2026-11-30.)
     ap.choose_roll(_neighbours(ctx, obj))
     if err := ap.move(ap.hover()):
         return SkillResult(False, f"pick failed re-aiming at the {obj.label}: {err}")

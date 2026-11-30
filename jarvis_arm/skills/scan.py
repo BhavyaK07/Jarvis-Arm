@@ -31,6 +31,9 @@ def _fresh_frame(ctx: SkillContext):
     return None
 
 
+from ..perception.triangulate import pixel_ray  # noqa: E402
+
+
 def _box_width(ctx: SkillContext, d) -> float | None:
     """Rough object width (m) from its bounding box projected onto the table.
     Over-estimates (the box includes the sides) - fine for keeping clear of it."""
@@ -64,7 +67,8 @@ def _look(ctx: SkillContext, query: str):
         if xy is None:
             skipped += 1
             continue
-        found.append(ctx.scene.observe(d.label, xy[0], xy[1], d.confidence, width=_box_width(ctx, d)))
+        ray = pixel_ray(ctx.pixel_to_table, *d.point_px, ctx.cfg.workspace.table_z_m)
+        found.append(ctx.scene.observe(d.label, xy[0], xy[1], d.confidence, width=_box_width(ctx, d), ray=ray))
     return (found, skipped), None
 
 
