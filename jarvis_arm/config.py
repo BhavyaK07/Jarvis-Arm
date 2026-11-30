@@ -113,10 +113,22 @@ class JointCfg(BaseModel):
 
 
 class GripperCfg(BaseModel):
+    fingers: Literal["stock", "finray"] = "stock"   # stock rigid SO-101 jaw, or the TPU Fin-Ray fins
     open_deg: float = 90
-    closed_deg: float = 0
+    # Where "fully closed" points the jaw. Unset = the default for `fingers`: stock
+    # 0 deg; finray -10 deg (the fins never meet in the jaw's range, and a soft fin
+    # holding a 3 cm block lets the jaw reach ~6 deg, past the stock threshold).
+    closed_override: float | None = Field(None, alias="closed_deg")
     pregrasp_deg: float = 70      # opening used to bracket an object (60 mm between the SO-101 pads)
-    held_min_deg: float = 4       # closed but stalled above this angle => something is in the jaws
+    held_min_deg: float = 4       # stalled more than this above closed_deg => something is in the jaws
+
+    model_config = {"populate_by_name": True}
+
+    @property
+    def closed_deg(self) -> float:
+        if self.closed_override is not None:
+            return self.closed_override
+        return {"stock": 0.0, "finray": -10.0}[self.fingers]
 
 
 class HandoverCfg(BaseModel):
@@ -135,6 +147,7 @@ class WorkspaceCfg(BaseModel):
     table_z_m: float = 0.0
     min_radius_m: float = 0.08
     max_radius_m: float = 0.38
+    max_pick_radius_m: float = 0.25   # stock jaw grasps get unreliable beyond this (place can go further)
     min_z_m: float = 0.005
 
 

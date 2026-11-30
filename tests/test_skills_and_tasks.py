@@ -154,3 +154,12 @@ def test_chat_does_not_narrate_a_plan_with_a_task():
     assert turn.task == "clear the table" and "assume" not in turn.reply
     assert all("assume" not in (m.get("content") or "") for m in chat.history)
     assert chat.respond("clear the table").reply == "On it."    # short acks pass through
+
+
+def test_pick_refuses_beyond_pick_reach(mock_ctx, registry):
+    cup = registry.call(mock_ctx, "find", {"description": "red cup"}).data["objects"][0]
+    obj = mock_ctx.scene.get(cup["id"])
+    obj.x, obj.y = 0.30, 0.05                       # 30 cm out: placeable, not pickable
+    r = registry.call(mock_ctx, "pick", {"object_id": cup["id"]})
+    assert not r.ok and "closer" in r.message and r.data["distance_m"] == 0.304
+    assert mock_ctx.scene.held() is None

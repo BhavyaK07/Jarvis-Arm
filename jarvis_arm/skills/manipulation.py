@@ -22,6 +22,7 @@ import logging
 import math
 import re
 import time
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -38,7 +39,6 @@ log = logging.getLogger(__name__)
 
 HOVER_Z_M = 0.12          # grasp-point height while looking / travelling
 CLEAR_M = 0.03            # fast approach stops this far back along the approach line
-TABLE_CLEAR_M = 0.022     # lowest grasp point: the fixed finger reaches 16 mm below it; keep ~6 mm off the table
 MAX_GRASP_DEPTH_M = 0.04  # never grip deeper than this below an object's top
 PROBE_ABOVE_TABLE_M = 0.02  # the ToF beam is aimed through this point on the object
 SLOW_DPS = 30
@@ -55,19 +55,43 @@ DEFAULT_TARGET_H_M = 0.05 # assumed height of a place target we haven't measured
 # Arm-joint LOADS are not used: on this arm gravity alone swings them by >100%
 # between nearby poses (false alarms in sim).
 GUARD = {"gripper": 25.0}
-# Points the moving finger passes through while closing from the pre-grasp angle
-# (gripper frame, from the sim pad geometry at 70, 45 and 20 deg). None of them
-# may come near a neighbouring object.
-MOVING_JAW_SWEEP = ((0.072, 0.0, -0.048), (0.053, 0.0, -0.071), (0.035, 0.0, -0.085))
 DEFAULT_NEIGHBOUR_R_M = 0.04   # assumed radius of a neighbour we have no width for
 # Preference order. Square-ish objects are only gripped well face-on, so the
 # square-on rolls come first; diagonal ones only when nothing else is clear.
 # TODO: estimate each object's yaw from the hover image and align to it.
 ROLL_CANDIDATES = (0.0, 90.0, -90.0, 45.0, -45.0, 135.0, -135.0)
-FIXED_FINGER_INNER_X = -0.0105   # gripper frame: inner face of the fixed finger
+
+@dataclass(frozen=True)
+class FingerGeom:
+    """Finger geometry that pick/place depends on (gripper frame, metres).
+
+    fixed_inner_x:   inner face of the fixed finger
+    moving_sweep:    points the moving finger passes through while closing from the
+                     pre-grasp angle (at 70, 45, 20 deg); none may come near a neighbour
+    table_clear:     lowest grasp point above the table (fixed fingertip depth below
+                     the grasp point + ~6 mm)
+    """
+    fixed_inner_x: float
+    moving_sweep: tuple[tuple[float, float, float], ...]
+    table_clear: float
+
+
+FINGERS = {
+    # stock rigid jaw: from the sim pad geometry
+    "stock": FingerGeom(-0.0105, ((0.072, 0.0, -0.048), (0.053, 0.0, -0.071), (0.035, 0.0, -0.085)), 0.022),
+    # XLeRobot Fin-Ray (drivers/finray.py): fin mid-face AND tip at each angle; the
+    # fixed fin tip reaches 19 mm below the grasp point
+    "finray": FingerGeom(-0.0142, ((0.066, 0.0, -0.053), (0.097, 0.0, -0.066), (0.049, 0.0, -0.069),
+                                   (0.072, 0.0, -0.094), (0.027, 0.0, -0.077), (0.037, 0.0, -0.109)), 0.025),
+}
+
+
+def _fingers(ctx: "SkillContext") -> FingerGeom:
+    return FINGERS[ctx.cfg.gripper.fingers]
 FINGER_GAP_M = 0.003             # leave this between the object and the fixed finger
 DEFAULT_WIDTH_M = 0.04           # assumed object width if the camera can't measure it
 JAW_CLEARANCE_M = 0.02    # gap to keep between the moving finger's sweep and a neighbour's edge
+TOF_HELD_MAX_MM = 60       # palm ToF reading that means "an object is between the fingers"
 LIFT_CHECK_M = 0.02        # first part of the lift is guarded: a jaw caught on a neighbour stalls it
 _NEGATIVE = re.compile(r"\b(no|not yet|wait|hold on|don'?t|stop)\b", re.I)
 _TAKEN = re.compile(r"\b(got it|got them|have it|i'?ve got|took it|thanks?|thank you|ok(ay)?|yes|yeah|yep|"
@@ -94,8 +118,17 @@ def _gripper_deg(ctx: "SkillContext") -> float:
     return ctx.controller.joint_positions()["gripper"]
 
 
-def _holding(ctx: "SkillContext") -> bool:
-    return _gripper_deg(ctx) > ctx.cfg.gripper.closed_deg + ctx.cfg.gripper.held_min_deg
+def _holding(ctx: "SkillContext", lifted: bool = False) -> bool:
+    """Something is in the jaws: the jaw stalled short of closed. Once LIFTED, also
+    believe the palm ToF: soft Fin-Ray fins bend under the load and let the jaw
+    close past the threshold while still holding (sim, 2026-11-29). Off the table,
+    the ToF only reads this close if an object sits between the fingers."""
+    if _gripper_deg(ctx) > ctx.cfg.gripper.closed_deg + ctx.cfg.gripper.held_min_deg:
+        return True
+    if not lifted:
+        return False
+    mm = ctx.tof.read_mm()
+    return mm is not None and mm <= TOF_HELD_MAX_MM
 
 
 class Approach:
@@ -156,7 +189,7 @@ class Approach:
             except Exception:  # noqa: BLE001
                 continue
             g = fk_frames(sol.q_deg)["wrist_roll"]
-            sweep = [(g @ transform(None, p))[:3, 3] for p in MOVING_JAW_SWEEP]
+            sweep = [(g @ transform(None, p))[:3, 3] for p in _fingers(self.ctx).moving_sweep]
             score = min(math.hypot(j[0] - ax, j[1] - ay) - ar for j in sweep for ax, ay, ar in avoid)
             if score >= JAW_CLEARANCE_M:
                 self.roll = roll
@@ -329,12 +362,12 @@ def pick(ctx: "SkillContext", obj: SceneObject) -> SkillResult:
             x, y = xy
     width = widths[0] if widths else DEFAULT_WIDTH_M
     height = top - table
-    z_grasp = max(top - min(0.5 * height, MAX_GRASP_DEPTH_M), table + TABLE_CLEAR_M)
+    z_grasp = max(top - min(0.5 * height, MAX_GRASP_DEPTH_M), table + _fingers(ctx).table_clear)
     ap.retarget(x, y, z_grasp)
     # Put the object just inside the FIXED finger, not mid-gap: the moving finger
     # swings in an arc, and a short swing meets the object's side instead of
     # pressing down on its top edge. Shift the grasp point along the closing axis.
-    want_x = FIXED_FINGER_INNER_X + width / 2 + FINGER_GAP_M
+    want_x = _fingers(ctx).fixed_inner_x + width / 2 + FINGER_GAP_M
     shift = GRASP_IN_GRIPPER[0] - want_x
     if shift > 0.001:
         close_axis = ap.closing_axis()
@@ -376,7 +409,7 @@ def pick(ctx: "SkillContext", obj: SceneObject) -> SkillResult:
     if err := ap.move(ap.hover()):
         return SkillResult(False, f"grabbed the {obj.label} but couldn't lift: {err}")
     time.sleep(0.2)
-    if not _holding(ctx):
+    if not _holding(ctx, lifted=True):
         ctx.scene.set_status(obj.id, "missing")
         return SkillResult(False, f"the {obj.label} slipped out while lifting")
 
@@ -404,6 +437,9 @@ def place(ctx: "SkillContext", held: SceneObject, x: float, y: float, target: Sc
         return SkillResult(False, f"place failed: no reachable approach to {where}")
     if err := ap.move(ap.hover()):
         return SkillResult(False, f"place failed: can't get above {where}: {err}")
+    # Check the grip HERE, still in the air: lower down the ToF could see the target.
+    if not _holding(ctx, lifted=True):
+        return SkillResult(False, f"lost the {held.label} on the way to {where}")
     if target is not None:
         # Re-locate the target from close up (its scan position can be a few cm off).
         mid = table + (target.height or DEFAULT_TARGET_H_M) / 2
@@ -419,8 +455,6 @@ def place(ctx: "SkillContext", held: SceneObject, x: float, y: float, target: Sc
             return SkillResult(False, f"place failed lowering onto {where}: {err}")
         # Touched down earlier than expected (target taller than assumed): that's
         # fine for placing - let go right here.
-    if not _holding(ctx):
-        return SkillResult(False, f"lost the {held.label} on the way to {where}")
     ctx.controller.set_gripper(g.pregrasp_deg)
     time.sleep(0.4)
     ap.move(ap.hover())

@@ -7,6 +7,8 @@ sees realistic failures (stale positions -> "ToF shows no object").
 """
 from __future__ import annotations
 
+import math
+
 from pydantic import BaseModel, Field
 
 from . import manipulation
@@ -30,6 +32,11 @@ def register(reg: SkillRegistry) -> None:
             return SkillResult(False, f"already holding {held.id} ({held.label}); place it first")
         if obj.status not in ("on_table", "placed"):
             return SkillResult(False, f"{obj.id} is {obj.status}; rescan")
+        dist, limit = math.hypot(obj.x, obj.y), ctx.cfg.workspace.max_pick_radius_m
+        if dist > limit:
+            return SkillResult(False, f"the {obj.label} is {dist * 100:.0f} cm away; I can only pick up to "
+                                      f"{limit * 100:.0f} cm. Ask the user to move it closer, then rescan.",
+                               {"distance_m": round(dist, 3), "max_pick_m": limit})
         if not ctx.simulated:
             return manipulation.pick(ctx, obj)
 

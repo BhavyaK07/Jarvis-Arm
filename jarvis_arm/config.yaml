@@ -93,10 +93,11 @@ joints:
   - {name: gripper,       id: 6, offset_ticks: 2048, sign: 1,  min_deg: -10,  max_deg: 100}
 
 gripper:
+  fingers: stock             # stock | finray (XLeRobot TPU Fin-Ray fins; sim model in drivers/finray.py)
   open_deg: 90
-  closed_deg: 0
+  # closed_deg: unset = per fingers (stock 0, finray -10)
   pregrasp_deg: 70           # 60 mm between pads, moving finger raised clear while descending (sim-measured)
-  held_min_deg: 4            # stalled above this after closing => holding something
+  held_min_deg: 4            # stalled this far above closed_deg => holding something
 
 # "Give me X": the arm holds X out at this fixed spot and waits for you to take it
 # (say "got it", or just pull). It never reaches toward your hand.
@@ -119,6 +120,8 @@ workspace:
   table_z_m: 0.0             # table plane height in base frame
   min_radius_m: 0.08
   max_radius_m: 0.38
+  max_pick_radius_m: 0.25    # picks beyond this fail on the stock jaw (misses, slips); place can go to max_radius_m.
+                             # Revisit when the Fin-Ray gripper is in the sim.
   min_z_m: 0.005
 
 # MuJoCo simulator (python -m jarvis_arm --sim). Model: python -m jarvis_arm.tools.fetch_so101_model

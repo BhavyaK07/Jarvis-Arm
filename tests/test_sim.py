@@ -16,7 +16,7 @@ if not Path(load_config().sim.model_path).exists():
     pytest.skip("SO-101 model not fetched", allow_module_level=True)
 
 from jarvis_arm.drivers.sim import (  # noqa: E402
-    SimCamera, SimGrounder, SimServoBus, SimToF, SimWorld, render_once,
+    SimCamera, SimGrounder, SimServoBus, SimToF, SimWorld, build_model, render_once,
 )
 from jarvis_arm.perception.grounding import ALL_OBJECTS  # noqa: E402
 
@@ -150,3 +150,38 @@ def test_controller_and_camera_end_to_end(cfg):
         ctl.shutdown()
         cam.stop()
         world.stop()
+
+
+def test_finray_fin_is_soft_and_holds_together(cfg):
+    """A 2 N push mid-face dents the TPU fin a couple of mm (stiffness is an estimate
+    until the printed fin is measured) and the rib/tip constraints stay closed."""
+    cfg.gripper.fingers = "finray"
+    cfg.sim.objects = []
+    m = build_model(cfg)
+    d = mujoco.MjData(m)
+    m.opt.gravity[:] = 0
+    mujoco.mj_forward(m, d)
+    assert d.ncon == 0                                    # fins clear of everything at rest
+    d.ctrl[:] = [d.qpos[m.jnt_qposadr[m.actuator_trnid[a, 0]]] for a in range(m.nu)]
+    root, mid = m.body("fin_fixed_root").id, m.body("fin_fixed_c2").id
+
+    def local(b):
+        R = d.xmat[root].reshape(3, 3)
+        return R.T @ (d.xpos[b] - d.xpos[root])
+    p0 = local(mid)
+    for _ in range(1500):
+        d.xfrc_applied[mid, :3] = -2.0 * d.xmat[root].reshape(3, 3)[:, 1]
+        mujoco.mj_step(m, d)
+    dent_mm = -1000 * (local(mid) - p0)[1]
+    assert 1.0 < dent_mm < 4.0, dent_mm
+    eq = d.efc_pos[d.efc_type == mujoco.mjtConstraint.mjCNSTR_EQUALITY]
+    assert np.abs(eq).max() < 1e-3
+
+
+def test_closed_angle_follows_the_fingers():
+    from jarvis_arm.config import GripperCfg
+    g = GripperCfg()
+    assert g.closed_deg == 0
+    g.fingers = "finray"
+    assert g.closed_deg == -10
+    assert GripperCfg(closed_deg=5, fingers="finray").closed_deg == 5

@@ -25,9 +25,11 @@ pytestmark = pytest.mark.slow
 
 
 class Rig:
-    def __init__(self, tmp_path, answers=("got it",)):
+    def __init__(self, tmp_path, answers=("got it",), fingers=None):
         cfg = load_config()
         cfg.logging.dir = str(tmp_path)
+        # whole suite with Fin-Ray fingers: JARVIS_FINGERS=finray pytest tests/test_manipulation.py
+        cfg.gripper.fingers = fingers or os.getenv("JARVIS_FINGERS", cfg.gripper.fingers)
         self.cfg, self.answers, self.asked = cfg, list(answers), []
         self.world = SimWorld(cfg)
         bus = SimServoBus(self.world, cfg)
@@ -160,6 +162,7 @@ def test_far_pick_never_halts_the_arm(rig):
     """At 33 cm the closing jaw squeezes the block into the table and the arm used
     to saturate until the overload watchdog halted it. The compliant close eases
     off instead. (Grasping this far out is still unreliable; see HANDOFF.)"""
+    rig.cfg.workspace.max_pick_radius_m = 0.38            # lift the cap to exercise the far grasp
     with rig.world.lock:
         adr = rig.world.model.jnt_qposadr[rig.world.model.body_jntadr[rig.body("green block")]]
         rig.world.data.qpos[adr:adr + 2] = [0.33, 0.04]
@@ -167,3 +170,37 @@ def test_far_pick_never_halts_the_arm(rig):
     ids = rig.ids()
     rig.call("pick", {"object_id": ids["green block"]})
     assert not rig.ctl.halted, rig.ctl.halt_reason
+
+
+def _move(rig, label, x, y):
+    with rig.world.lock:
+        adr = rig.world.model.jnt_qposadr[rig.world.model.body_jntadr[rig.body(label)]]
+        rig.world.data.qpos[adr:adr + 2] = [x, y]
+        rig.world.data.qvel[:] = 0
+
+
+@pytest.fixture
+def finray_rig(tmp_path):
+    r = Rig(tmp_path, fingers="finray")
+    r.cfg.workspace.max_pick_radius_m = 0.38
+    yield r
+    r.close()
+
+
+def test_finray_picks_far_where_the_stock_jaw_fails(finray_rig):
+    """28 cm out: the stock jaw closes on nothing here; the Fin-Ray fins hold it."""
+    _move(finray_rig, "green block", 0.28, 0.04)
+    ids = finray_rig.ids()
+    r = finray_rig.call("pick", {"object_id": ids["green block"]})
+    assert r.ok, r.message
+    assert finray_rig.truth("green block")[2] > 0.05 and not finray_rig.ctl.halted
+
+
+def test_finray_cup_into_bowl(finray_rig):
+    """The 5 cm cup used to wedge into the table and overload the arm at 1.0 N*m."""
+    ids = finray_rig.ids()
+    r = finray_rig.call("pick", {"object_id": ids["red cup"]})
+    assert r.ok, r.message
+    r = finray_rig.call("place", {"object_id": ids["blue bowl"]})
+    assert r.ok, r.message
+    assert not finray_rig.ctl.halted

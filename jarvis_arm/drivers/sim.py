@@ -80,14 +80,18 @@ def build_model(cfg: Config) -> mujoco.MjModel:
                 pos=[0, 0, tz], rgba=[0.66, 0.55, 0.42, 1], group=OBJECT_GEOM_GROUP,
                 friction=[1.0, 0.005, 0.0001])
 
-    _add_finger_pads(spec)
+    if cfg.gripper.fingers == "finray":
+        _add_finray_fingers(spec)
+    else:
+        _add_finger_pads(spec)
     # Grasping: the no-slip solver + elliptic friction cone keep held objects from
     # creeping out; capping the gripper's squeeze (like setting the real servo's
     # torque limit to ~35%) avoids deep contact penetration. Tuned so a 3 cm block
     # and a 5 cm cup both lift cleanly and the jaw stalls at a readable angle.
     spec.option.noslip_iterations = 10
     spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
-    spec.actuator("gripper").forcerange = [-GRIPPER_FORCE_NM, GRIPPER_FORCE_NM]
+    force = GRIPPER_FORCE_NM[cfg.gripper.fingers]
+    spec.actuator("gripper").forcerange = [-force, force]
     spec.body("gripper").add_camera(name=WRIST_CAM, pos=list(WRIST_CAM_POS), quat=[1, 0, 0, 0],
                                     fovy=sc.camera_fovy_deg)
     ov_pos, ov_target = [0.62, -0.42, 0.42], [0.18, 0.0, 0.08]
@@ -114,7 +118,10 @@ def build_model(cfg: Config) -> mujoco.MjModel:
 FIXED_PAD = dict(pos=[-0.0135, 0.0, -0.081], size=[0.003, 0.009, 0.023])
 MOVING_PAD = dict(pos=[-0.0053, -0.0576, 0.0188], size=[0.003, 0.023, 0.009])
 PAD_FRICTION = [1.5, 0.02, 0.002]
-GRIPPER_FORCE_NM = 1.0
+# Gripper squeeze cap (N*m), like the real servo's torque limit. Fin-Ray: 0.5 (~15%).
+# At 1.0 the moving fin, ~30 deg open on a 5 cm cup, wedges the cup into the table
+# until the arm overloads; the soft, grippy fins hold fine with less (2026-11-29).
+GRIPPER_FORCE_NM = {"stock": 1.0, "finray": 0.5}
 
 
 def _add_finger_pads(spec: "mujoco.MjSpec") -> None:
@@ -125,6 +132,23 @@ def _add_finger_pads(spec: "mujoco.MjSpec") -> None:
                 g.contype = g.conaffinity = 0
         b.add_geom(name=f"{body}_pad", type=mujoco.mjtGeom.mjGEOM_BOX, group=3,
                    friction=PAD_FRICTION, condim=4, solref=[0.006, 1], rgba=[0.9, 0.3, 0.9, 0.6], **pad)
+
+
+def _add_finray_fingers(spec: "mujoco.MjSpec") -> None:
+    """XLeRobot TPU Fin-Ray fins instead of the stock rigid fingers (drivers/finray.py)."""
+    from ..tools.fetch_so101_model import FINRAY_DEST
+    from .finray import FIXED_MOUNT, MOVING_MOUNT, add_finray
+    for stock, xle in (("wrist_roll_follower_so101_v1", "xle_fixed_jaw_base.stl"),
+                       ("moving_jaw_so101_v1", "xle_moving_jaw_base.stl")):
+        path = (FINRAY_DEST / xle).resolve()
+        if path.exists():      # visual only; without it the stock fingers are drawn around the fins
+            spec.mesh(stock).file = str(path)
+    for body in ("gripper", "moving_jaw_so101_v1"):
+        for g in spec.body(body).geoms:
+            if g.type == mujoco.mjtGeom.mjGEOM_MESH and g.contype:
+                g.contype = g.conaffinity = 0
+    add_finray(spec, "fin_fixed", FIXED_MOUNT)
+    add_finray(spec, "fin_moving", MOVING_MOUNT)
 
 
 # --------------------------------------------------------------------- world

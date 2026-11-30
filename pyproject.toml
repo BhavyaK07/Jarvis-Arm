@@ -52,4 +52,5 @@ jarvis_arm = ["config.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]          # so tests can import tools/
 markers = ["slow: real-time physics tests (~1 min); skip with -m 'not slow'"]
