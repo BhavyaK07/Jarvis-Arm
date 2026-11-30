@@ -228,18 +228,31 @@ def main(argv: list[str] | None = None) -> int:
                    help="use Gemini Robotics-ER for grounding (default in hardware mode; sim/mock use ground truth)")
     p.add_argument("--agent", choices=["auto", "gemini", "scripted"], default="auto",
                    help="task planner: gemini (ER 2), scripted (offline rules); auto = gemini if a key is set")
+    p.add_argument("--fingers", choices=["stock", "finray"], help="gripper fingers (default: config)")
+    p.add_argument("--scene", type=int, metavar="N",
+                   help="with --sim: lay the table out like eval trial N (python -m jarvis_arm.eval)")
     p.add_argument("--no-tts", action="store_true", help="print replies only")
     p.add_argument("-v", "--verbose", action="store_true")
     a = p.parse_args(argv)
 
     load_dotenv()
-    cfg = load_config(a.config)
+    cfg = load_config(a.config) if a.config else load_config()
     if a.hardware and a.sim:
         p.error("--hardware and --sim are mutually exclusive")
     if a.hardware:
         cfg.mode = "hardware"
     elif a.sim:
         cfg.mode = "sim"
+    if a.fingers:
+        cfg.gripper.fingers = a.fingers
+    if a.scene is not None:
+        if cfg.mode != "sim":
+            p.error("--scene needs --sim")
+        from .eval.harness import build_trial
+        task, _scene, trial_cfg = build_trial(cfg, a.scene, 0, cfg.gripper.fingers)
+        cfg.sim.objects = trial_cfg.sim.objects
+        print(f"eval scene {a.scene}: {', '.join(o.label for o in cfg.sim.objects)}. "
+              f"The eval asked: \"{task.instruction}\"")
     setup_logging(cfg, a.verbose)
 
     app = build_app(cfg, text=a.text, offline=a.offline, tts=not a.no_tts,
