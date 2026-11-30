@@ -42,6 +42,11 @@ TABLE_CLEAR_M = 0.022     # lowest grasp point: the fixed finger reaches 16 mm b
 MAX_GRASP_DEPTH_M = 0.04  # never grip deeper than this below an object's top
 PROBE_ABOVE_TABLE_M = 0.02  # the ToF beam is aimed through this point on the object
 SLOW_DPS = 30
+CLOSE_TIME_S = 1.5           # the jaw stalls on the object, so closing ends on time, not on arrival
+CLOSE_SETTLE_S = 0.4         # telemetry runs at 5 Hz: wait for post-move readings
+CLOSE_STRAIN_PCT = 35        # arm load change while closing that means "squeezing it into the table"
+CLOSE_EASE_STEP_M = 0.001    # ...then back up the approach line this much at a time (servos saturate at ~1 mm error)
+CLOSE_EASE_MAX_M = 0.005     # more than this and the object slides out of the fingertips
 SETTLE_S = 0.3
 MAX_REFINE_SHIFT_M = 0.06 # a re-detection further than this from the estimate is a different object
 DEFAULT_TARGET_H_M = 0.05 # assumed height of a place target we haven't measured
@@ -344,7 +349,8 @@ def pick(ctx: "SkillContext", obj: SceneObject) -> SkillResult:
                                   f"it may be off-centre - rescan and retry")
 
     # 5. Close; a jaw that stalls part-way is holding something.
-    ctx.controller.set_gripper(g.closed_deg, timeout_s=1.5)   # stalls on the object: timeout expected
+    if err := _close_compliant(ctx, ap):
+        return SkillResult(False, f"pick failed while closing on the {obj.label}: {err}")
     time.sleep(0.3)
     if _gripper_deg(ctx) > g.pregrasp_deg - 20:
         # The jaw barely moved: it is jammed against something, not gripping.
@@ -423,6 +429,33 @@ def place(ctx: "SkillContext", held: SceneObject, x: float, y: float, target: Sc
 
 
 # ----------------------------------------------------------------- handover
+def _close_compliant(ctx: "SkillContext", ap: Approach) -> str | None:
+    """Close the jaw, easing the arm back up the approach line if it starts to strain.
+
+    On a tilted approach the closing jaw squeezes the object down into the
+    table; the table pushes the gripper up and the arm servos fight it. Far from
+    the base (less leverage) that saturated shoulder_lift/elbow_flex until the
+    overload watchdog halted the arm (seen in sim at >= 0.23 m, 2026-11-28).
+    Backing off a few mm relieves the wedge without letting go."""
+    g = ctx.cfg.gripper
+    time.sleep(CLOSE_SETTLE_S)            # loads right after a move are deceleration, not gravity
+    baseline = _arm_loads(ctx)
+    r = ctx.controller.set_gripper(g.closed_deg, wait=False)
+    if not r.ok:
+        return r.reason
+    eased, deadline = 0.0, time.monotonic() + CLOSE_TIME_S
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
+        # The table pushing the gripper UP shows as a rise in shoulder_lift/elbow_flex load.
+        strain = float((_arm_loads(ctx) - baseline)[1:3].max())
+        if strain > CLOSE_STRAIN_PCT and eased < CLOSE_EASE_MAX_M:
+            eased += CLOSE_EASE_STEP_M
+            if err := ap.move(ap.back(eased)):
+                return err
+            deadline = max(deadline, time.monotonic() + 0.3)   # give the jaw time to finish
+    return None
+
+
 def _arm_loads(ctx: "SkillContext") -> np.ndarray:
     tel = ctx.controller.telemetry()
     return np.array([tel[n].load_pct if n in tel else 0.0 for n in ARM_JOINTS[:4]])

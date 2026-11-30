@@ -35,7 +35,7 @@ chat:
   temperature: 0.75
   max_tokens: 600                    # includes hidden reasoning tokens; spoken length is set by the prompt
   history_turns: 12          # user+assistant pairs kept (system prompt always kept)
-  humour: 75
+  humour: 100
 
 agent:
   model: gemini-robotics-er-2-preview   # ER 1.5/1.6 are deprecated

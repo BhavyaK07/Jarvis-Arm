@@ -154,3 +154,16 @@ def test_pick_fails_cleanly_when_the_object_is_gone(rig):
     r = rig.call("pick", {"object_id": ids["green block"]})
     assert not r.ok and "rescan" in r.message
     assert not rig.ctl.halted                             # a failed pick is not an emergency
+
+
+def test_far_pick_never_halts_the_arm(rig):
+    """At 33 cm the closing jaw squeezes the block into the table and the arm used
+    to saturate until the overload watchdog halted it. The compliant close eases
+    off instead. (Grasping this far out is still unreliable; see HANDOFF.)"""
+    with rig.world.lock:
+        adr = rig.world.model.jnt_qposadr[rig.world.model.body_jntadr[rig.body("green block")]]
+        rig.world.data.qpos[adr:adr + 2] = [0.33, 0.04]
+        rig.world.data.qvel[:] = 0
+    ids = rig.ids()
+    rig.call("pick", {"object_id": ids["green block"]})
+    assert not rig.ctl.halted, rig.ctl.halt_reason
