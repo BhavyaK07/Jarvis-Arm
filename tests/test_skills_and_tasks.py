@@ -163,3 +163,28 @@ def test_pick_refuses_beyond_pick_reach(mock_ctx, registry):
     r = registry.call(mock_ctx, "pick", {"object_id": cup["id"]})
     assert not r.ok and "closer" in r.message and r.data["distance_m"] == 0.304
     assert mock_ctx.scene.held() is None
+
+
+def test_hold_check_trusts_the_tof_for_finray_once_lifted():
+    """Soft fins make the jaw angle wrong both ways; once lifted the palm ToF decides.
+    The stock jaw keeps jaw-first (its ToF beam misses narrow objects)."""
+    from jarvis_arm.config import load_config
+    from jarvis_arm.skills.manipulation import _holding
+
+    def ctx(fingers, jaw, tof_mm):
+        cfg = load_config()
+        cfg.gripper.fingers = fingers
+        return SimpleNamespace(cfg=cfg, controller=SimpleNamespace(joint_positions=lambda: {"gripper": jaw}),
+                               tof=SimpleNamespace(read_mm=lambda: tof_mm))
+    # Fin-Ray: jaw says empty (-8), ToF sees the object 45 mm away -> holding
+    assert _holding(ctx("finray", -8, 45), lifted=True)
+    # Fin-Ray: jaw says holding (-3.9: a fin pressed on something), ToF sees the table -> NOT holding
+    assert not _holding(ctx("finray", -3.9, 111), lifted=True)
+    # Fin-Ray, no ToF reading: fall back to the jaw
+    assert _holding(ctx("finray", 5, None), lifted=True)
+    # on the table only the jaw counts (the ToF sees the object we're about to pick)
+    assert not _holding(ctx("finray", -9, 30), lifted=False)
+    # stock: jaw first, ToF backs it up
+    assert _holding(ctx("stock", 10, 300), lifted=True)
+    assert _holding(ctx("stock", 1, 40), lifted=True)
+    assert not _holding(ctx("stock", 1, 300), lifted=True)

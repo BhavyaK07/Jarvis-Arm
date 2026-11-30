@@ -81,9 +81,18 @@ TIP_IN_GRIPPER = (-0.0079, -0.000218121, -0.0981274)     # gripperframe site = f
 # on the way down, and 1.5 cm up from the fingertips. Measured from the SO-101
 # jaw meshes in sim; RE-MEASURE for the Fin-Ray gripper.
 GRASP_IN_GRIPPER = (0.020, 0.0, -0.088)
-# VL53L1X on the palm, centred over the grasp point, beam along the approach axis.
-TOF_IN_GRIPPER = (0.020, 0.0, -0.030)
+# VL53L1X on the palm, beam along the approach axis. Stock: centred over the grasp
+# point. Fin-Ray: the plate of cad/cam_tof_mount.py, under the gripper servo and
+# nearer the fixed finger (Fin-Ray grasps sit at x ~ 0..4 mm, so a beam at x = 20 mm
+# misses a 3 cm block); origin = the plate's underside.
+TOF_BY_FINGERS = {"stock": (0.020, 0.0, -0.030), "finray": (-0.002, 0.0, -0.0424)}
+TOF_IN_GRIPPER = TOF_BY_FINGERS["stock"]
 TOOLS = {"tip": TIP_IN_GRIPPER, "grasp": GRASP_IN_GRIPPER, "tof": TOF_IN_GRIPPER}
+
+
+def tools_for(fingers: str = "stock") -> dict[str, tuple[float, float, float]]:
+    """Tool points for a finger type (only the ToF moves)."""
+    return {**TOOLS, "tof": TOF_BY_FINGERS[fingers]}
 # Wrist camera lens in the gripper frame. Matches the 32x32 hex-nut mount in the
 # MJCF; MEASURE THIS on the real arm (camera calibration milestone).
 CAMERA_IN_GRIPPER = (0.0025, 0.067, -0.021)
@@ -119,7 +128,7 @@ def rot_z(theta: float) -> np.ndarray:
 _FIXED = [transform(quat_to_R(q), p) for _, p, q in LINKS]
 
 
-def fk_frames(q_deg: Sequence[float]) -> dict[str, np.ndarray]:
+def fk_frames(q_deg: Sequence[float], tools: dict | None = None) -> dict[str, np.ndarray]:
     """Forward kinematics: the 4x4 pose of every frame, in the base frame.
 
     q_deg: the 5 arm joint angles in ARM_JOINTS order (degrees).
@@ -133,16 +142,16 @@ def fk_frames(q_deg: Sequence[float]) -> dict[str, np.ndarray]:
         T = T @ fixed @ transform(rot_z(math.radians(deg)))
         frames[name] = T
     gripper = T
-    for tool, offset in TOOLS.items():
+    for tool, offset in (tools or TOOLS).items():
         frames[tool] = gripper @ transform(None, offset)
     frames["camera"] = gripper @ transform(_MJ_TO_CV, CAMERA_IN_GRIPPER)
     return frames
 
 
-def fk(q_deg: Sequence[float], tool: str = "tip") -> tuple[np.ndarray, np.ndarray]:
+def fk(q_deg: Sequence[float], tool: str = "tip", tools: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
     """(tool point position xyz, approach unit vector) for 5 arm joint angles.
     tool: "tip" (fixed-jaw tip), "grasp" (centre between the jaws) or "tof"."""
-    g = fk_frames(q_deg)
+    g = fk_frames(q_deg, tools)
     return g[tool][:3, 3].copy(), -g["wrist_roll"][:3, 2].copy()
 
 
@@ -173,7 +182,8 @@ class Kinematics:
     ANG_TOL_DEG = 2.0           # ... and approach within 2 degrees
     ORIENT_WEIGHT_M = 0.05      # 1 rad of approach error "costs" like 5 cm of position error
 
-    def __init__(self, joints: list[JointCfg]):
+    def __init__(self, joints: list[JointCfg], fingers: str = "stock"):
+        self.tools = tools_for(fingers)
         by = {j.name: j for j in joints}
         missing = [n for n in ARM_JOINTS if n not in by]
         if missing:
@@ -182,9 +192,8 @@ class Kinematics:
         self.hi = np.array([by[n].max_deg for n in ARM_JOINTS])
 
     # ------------------------------------------------------------------ FK
-    @staticmethod
-    def fk(q_deg: Sequence[float], tool: str = "tip") -> tuple[np.ndarray, np.ndarray]:
-        return fk(q_deg, tool)
+    def fk(self, q_deg: Sequence[float], tool: str = "tip") -> tuple[np.ndarray, np.ndarray]:
+        return fk(q_deg, tool, self.tools)
 
     @staticmethod
     def camera_pose(q_deg: Sequence[float]) -> np.ndarray:
@@ -258,7 +267,7 @@ class Kinematics:
                   tool: str = "tip") -> np.ndarray:
         """6 numbers that are all zero exactly when the pose is right:
         3 for tool position error (m), 3 for approach direction error (weighted)."""
-        p, a = fk([*q4, roll], tool)
+        p, a = fk([*q4, roll], tool, self.tools)
         want = self.wanted_approach(a, target_p[0], target_p[1], pitch)
         return np.concatenate([p - target_p, self.ORIENT_WEIGHT_M * (a - want)])
 

@@ -39,7 +39,7 @@ class ArmController:
         self.bus = bus
         self.cfg = cfg
         self.jm = JointMap(cfg.joints)
-        self.kin = Kinematics(cfg.joints)
+        self.kin = Kinematics(cfg.joints, cfg.gripper.fingers)
         self._joints = {j.name: j for j in cfg.joints}
         self._cmds: queue.Queue[tuple[Callable[[ServoBus], object], Future]] = queue.Queue()
         self._halt_req = threading.Event()

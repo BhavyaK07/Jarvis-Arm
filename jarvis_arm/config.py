@@ -157,6 +157,7 @@ class SimObjectCfg(BaseModel):
     # box: half-extents [x, y, z]; cylinder: [radius, half_height]; sphere: [radius]
     size: list[float]
     pos: tuple[float, float]                    # table (x, y), base frame metres
+    yaw_deg: float = 0.0                        # rotation about the vertical axis
     rgba: tuple[float, float, float, float] = (0.8, 0.2, 0.2, 1.0)
     mass: float = Field(0.05, gt=0)
 

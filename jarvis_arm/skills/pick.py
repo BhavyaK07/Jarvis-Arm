@@ -16,6 +16,7 @@ from .context import SkillContext
 from .registry import SkillRegistry, SkillResult
 
 TOF_HELD_MAX_MM = 60
+SCAN_SLACK_M = 0.05
 
 
 class PickArgs(BaseModel):
@@ -32,11 +33,12 @@ def register(reg: SkillRegistry) -> None:
             return SkillResult(False, f"already holding {held.id} ({held.label}); place it first")
         if obj.status not in ("on_table", "placed"):
             return SkillResult(False, f"{obj.id} is {obj.status}; rescan")
+        # Early check on the scan estimate. That estimate puts tall objects a few cm
+        # too far out (their centre projects past them), so allow SCAN_SLACK_M here;
+        # manipulation.pick checks again exactly once it has measured the height.
         dist, limit = math.hypot(obj.x, obj.y), ctx.cfg.workspace.max_pick_radius_m
-        if dist > limit:
-            return SkillResult(False, f"the {obj.label} is {dist * 100:.0f} cm away; I can only pick up to "
-                                      f"{limit * 100:.0f} cm. Ask the user to move it closer, then rescan.",
-                               {"distance_m": round(dist, 3), "max_pick_m": limit})
+        if dist > limit + (0.0 if ctx.simulated else SCAN_SLACK_M):
+            return manipulation.too_far(obj, dist, limit)
         if not ctx.simulated:
             return manipulation.pick(ctx, obj)
 

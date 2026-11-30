@@ -74,6 +74,7 @@ class FingerGeom:
     fixed_inner_x: float
     moving_sweep: tuple[tuple[float, float, float], ...]
     table_clear: float
+    tof_decides_hold: bool = False   # once lifted, the palm ToF (not the jaw angle) says "holding"
 
 
 FINGERS = {
@@ -82,7 +83,8 @@ FINGERS = {
     # XLeRobot Fin-Ray (drivers/finray.py): fin mid-face AND tip at each angle; the
     # fixed fin tip reaches 19 mm below the grasp point
     "finray": FingerGeom(-0.0142, ((0.066, 0.0, -0.053), (0.097, 0.0, -0.066), (0.049, 0.0, -0.069),
-                                   (0.072, 0.0, -0.094), (0.027, 0.0, -0.077), (0.037, 0.0, -0.109)), 0.025),
+                                   (0.072, 0.0, -0.094), (0.027, 0.0, -0.077), (0.037, 0.0, -0.109)), 0.025,
+                         tof_decides_hold=True),
 }
 
 
@@ -96,6 +98,12 @@ LIFT_CHECK_M = 0.02        # first part of the lift is guarded: a jaw caught on 
 _NEGATIVE = re.compile(r"\b(no|not yet|wait|hold on|don'?t|stop)\b", re.I)
 _TAKEN = re.compile(r"\b(got it|got them|have it|i'?ve got|took it|thanks?|thank you|ok(ay)?|yes|yeah|yep|"
                     r"let go|release( it)?|done)\b", re.I)
+
+
+def too_far(obj: SceneObject, dist: float, limit: float) -> SkillResult:
+    return SkillResult(False, f"the {obj.label} is {dist * 100:.0f} cm away; I can only pick up to "
+                              f"{limit * 100:.0f} cm. Ask the user to move it closer, then rescan.",
+                       {"distance_m": round(dist, 3), "max_pick_m": limit})
 
 
 def handover_reply(ans: str) -> str:
@@ -119,16 +127,24 @@ def _gripper_deg(ctx: "SkillContext") -> float:
 
 
 def _holding(ctx: "SkillContext", lifted: bool = False) -> bool:
-    """Something is in the jaws: the jaw stalled short of closed. Once LIFTED, also
-    believe the palm ToF: soft Fin-Ray fins bend under the load and let the jaw
-    close past the threshold while still holding (sim, 2026-11-29). Off the table,
-    the ToF only reads this close if an object sits between the fingers."""
-    if _gripper_deg(ctx) > ctx.cfg.gripper.closed_deg + ctx.cfg.gripper.held_min_deg:
-        return True
+    """Is something in the jaws?
+
+    On the table (not lifted) only the jaw can tell: it stalled short of closed.
+    Once LIFTED, off the table, the palm ToF reads short only if an object sits
+    between the fingers. For Fin-Ray fingers the ToF DECIDES: the soft fins make
+    the jaw angle wrong both ways (bent fins let it close past the threshold while
+    holding; a fin pressed on something kept it open with the cup already on the
+    table - 5 false successes in the first 50-trial eval, 2026-11-30). For the stock
+    jaw the angle is reliable and the ToF only backs it up (its beam misses objects
+    narrower than ~25 mm)."""
+    jaw = _gripper_deg(ctx) > ctx.cfg.gripper.closed_deg + ctx.cfg.gripper.held_min_deg
     if not lifted:
-        return False
+        return jaw
     mm = ctx.tof.read_mm()
-    return mm is not None and mm <= TOF_HELD_MAX_MM
+    seen = mm is not None and mm <= TOF_HELD_MAX_MM
+    if _fingers(ctx).tof_decides_hold and mm is not None:
+        return seen
+    return jaw or seen
 
 
 class Approach:
@@ -317,6 +333,39 @@ def _tof_hit(ctx: "SkillContext") -> np.ndarray | None:
     return np.array(p) + np.array(a) * mm / 1000.0
 
 
+def _tof_probe(ctx: "SkillContext", ap: "Approach") -> np.ndarray | None:
+    """ToF hit with the BEAM (not the grasp point) on the approach line.
+
+    Stock layout: the beam runs through the grasp point, so read from the hover.
+    Fin-Ray: it sits 22 mm from the grasp point along the closing axis, so slide
+    the hover by that much for the reading. Far out the hover is already at the
+    edge of reach and the slide can push it over; then tilt up to 20 deg shallower
+    (the hit point comes from the arm's actual pose, so a tilted beam still
+    measures the top). The planned pitch is restored by the next approach move.
+    (Sliding the "tof" tool point directly does not work: the 5-joint IK cannot
+    place a point that sits sideways of the arm's plane.)"""
+    tools = ctx.controller.kin.tools
+    dx = tools["grasp"][0] - tools["tof"][0]
+    if abs(dx) < 0.002:
+        return _tof_hit(ctx)
+    pitch = ap.pitch
+    try:
+        for dp in (0, 10, 20):
+            ap.pitch = min(pitch + dp, -30.0)
+            try:
+                err = ap.move(ap.hover() + ap.closing_axis() * dx)
+            except Exception as e:  # noqa: BLE001 - the closing-axis IK can be unreachable too
+                err = str(e)
+            if err is None:
+                return _tof_hit(ctx)
+            log.debug("ToF probe at pitch %.0f: %s", ap.pitch, err)
+    finally:
+        ap.pitch = pitch
+    log.info("ToF probe: no reachable pose puts the beam on the target; reading from the hover")
+    ap.move(ap.hover())
+    return _tof_hit(ctx)
+
+
 # ----------------------------------------------------------------- pick
 def _neighbours(ctx: "SkillContext", *exclude: SceneObject | None) -> list[tuple[float, float, float]]:
     """(x, y, radius) of every other object on the table."""
@@ -346,9 +395,10 @@ def pick(ctx: "SkillContext", obj: SceneObject) -> SkillResult:
     ap.choose_roll(_neighbours(ctx, obj))
     if err := ap.move(ap.hover()):
         return SkillResult(False, f"pick failed re-aiming at the {obj.label}: {err}")
-    # 2. The ToF beam now runs down the approach line through the object: its
-    #    first hit is the object's top.
-    hit = _tof_hit(ctx)
+    # 2. Put the ToF beam on the approach line through the object: its first hit
+    #    is the object's top. (Fin-Ray: the beam sits 22 mm from the grasp point,
+    #    so slide over by that much along the closing axis for this reading.)
+    hit = _tof_probe(ctx, ap)
     if hit is None or hit[2] < table + 0.008:
         return SkillResult(False, f"pick failed: ToF sees only the table where the {obj.label} should be "
                                   f"(moved? rescan)", {"x": round(x, 3), "y": round(y, 3)})
@@ -362,6 +412,9 @@ def pick(ctx: "SkillContext", obj: SceneObject) -> SkillResult:
             x, y = xy
     width = widths[0] if widths else DEFAULT_WIDTH_M
     height = top - table
+    if math.hypot(x, y) > ctx.cfg.workspace.max_pick_radius_m:      # exact now that the height is known
+        ap.move(ap.hover())
+        return too_far(obj, math.hypot(x, y), ctx.cfg.workspace.max_pick_radius_m)
     z_grasp = max(top - min(0.5 * height, MAX_GRASP_DEPTH_M), table + _fingers(ctx).table_clear)
     ap.retarget(x, y, z_grasp)
     # Put the object just inside the FIXED finger, not mid-gap: the moving finger
@@ -503,6 +556,9 @@ def handover(ctx: "SkillContext", held: SceneObject) -> SkillResult:
     if not r.ok:
         return SkillResult(False, f"handover failed: can't reach the handover pose: {r.reason}")
     time.sleep(0.5)
+    if not _holding(ctx, lifted=True):       # never offer an empty gripper
+        ctx.scene.set_status(held.id, "missing")
+        return SkillResult(False, f"dropped the {held.label} on the way to you; rescan")
     baseline = _arm_loads(ctx)
     grip0 = _gripper_deg(ctx)
 

@@ -29,7 +29,7 @@ if sys.platform == "darwin":
 import mujoco
 import numpy as np
 
-from ..arm.kinematics import CAMERA_IN_GRIPPER, DEG_PER_TICK, TOF_IN_GRIPPER, JointMap
+from ..arm.kinematics import CAMERA_IN_GRIPPER, DEG_PER_TICK, TOF_BY_FINGERS, JointMap
 from ..config import Config, SimCfg, SimObjectCfg
 from ..perception.calibration import Intrinsics, pixel_to_table
 from ..perception.grounding import ALL_OBJECTS, Detection
@@ -100,7 +100,9 @@ def build_model(cfg: Config) -> mujoco.MjModel:
     shapes = {"box": mujoco.mjtGeom.mjGEOM_BOX, "cylinder": mujoco.mjtGeom.mjGEOM_CYLINDER,
               "sphere": mujoco.mjtGeom.mjGEOM_SPHERE}
     for i, o in enumerate(sc.objects):
-        b = wb.add_body(name=f"sim_obj{i}", pos=[o.pos[0], o.pos[1], tz + o.half_height + 1e-4])
+        yaw = math.radians(o.yaw_deg)
+        b = wb.add_body(name=f"sim_obj{i}", pos=[o.pos[0], o.pos[1], tz + o.half_height + 1e-4],
+                        quat=[math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)])
         b.add_freejoint()
         size = list(o.size) + [0.0] * (3 - len(o.size))
         b.add_geom(name=f"sim_obj{i}_geom", type=shapes[o.shape], size=size, rgba=list(o.rgba),
@@ -423,20 +425,23 @@ def render_once(world: SimWorld, cam: str = WRIST_CAM, width: int | None = None,
 
 # ------------------------------------------------------------------------ ToF
 class SimToF:
-    """VL53L1X stand-in: ray from the palm (TOF_IN_GRIPPER, between the jaws) along
-    the approach axis (gripper -Z), hitting only table/objects, not the robot itself."""
+    """VL53L1X stand-in: ray from the palm (TOF_BY_FINGERS, between the jaws) along
+    the approach axis (gripper -Z), hitting only table/objects, not the robot itself.
+    A ray, not the real sensor's 27 deg cone: on hardware set a small ROI (4x4 SPADs,
+    ~15 deg) or the Fin-Ray fins at the edge of the cone will read as an object."""
 
     MAX_RANGE_MM = 1300   # VL53L1X short-distance mode
 
     def __init__(self, world: SimWorld):
         self.w = world
         self.gripper = world.model.body("gripper").id
+        self.offset = TOF_BY_FINGERS[world.cfg.gripper.fingers]
 
     def read_mm(self) -> int | None:
         with self.w.lock:
             R = self.w.data.xmat[self.gripper].reshape(3, 3)
             approach = -R[:, 2]
-            origin = self.w.data.xpos[self.gripper] + R @ np.array(TOF_IN_GRIPPER)
+            origin = self.w.data.xpos[self.gripper] + R @ np.array(self.offset)
         dist, _ = self.w.ray_m(origin, approach)
         if dist < 0 or dist * 1000 > self.MAX_RANGE_MM:
             return None
@@ -463,9 +468,14 @@ class SimGrounder:
         intr = self.w.intrinsics(w, h)
         T = self.w.camera_pose_cv(self.cam)
         q = set(query.lower().split())
+        states = self.w.object_states()
+        # Best word match only: "yellow block" must not also return the green block
+        # (a real detector tells them apart). Any shared word still counts if that
+        # is the best there is ("block" -> every block).
+        best = max((len(q & set(o["label"].lower().split())) for o in states), default=0)
         out = []
-        for o in self.w.object_states():
-            if query != ALL_OBJECTS and not q & set(o["label"].lower().split()):
+        for o in states:
+            if query != ALL_OBJECTS and (best == 0 or len(q & set(o["label"].lower().split())) < best):
                 continue
             uv = self._project(o["pos"], T, intr)
             if uv is None or not (0 <= uv[0] < w and 0 <= uv[1] < h):

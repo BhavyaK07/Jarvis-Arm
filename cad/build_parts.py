@@ -15,8 +15,8 @@ Parts:
             pattern is a guess, and this plate will probably become the floor of the
             pedestal. Measure your adapter first.
 
-Removed (2026-11-28): the Pi Camera Module 3 + ToF bracket. We switched to a 32x32 USB
-wrist camera, and it will be merged with the wrist roll + Fin-Ray gripper into one part.
+The wrist camera + ToF mount for the Fin-Ray gripper is its own script:
+cad/cam_tof_mount.py (replaces the Pi Camera Module 3 bracket removed 2026-11-28).
 """
 from pathlib import Path
 import urllib.request
