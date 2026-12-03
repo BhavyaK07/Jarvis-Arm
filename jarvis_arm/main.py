@@ -111,8 +111,9 @@ def build_app(cfg: Config, *, text: bool, offline: bool, tts: bool = True,
             world.launch_viewer()
         world.start()
     else:
-        from .drivers.camera import OpenCVCamera
+        from .drivers.camera import open_camera
         from .drivers.servo_bus import FeetechServoBus
+        from .perception import camera_calib
         from .drivers.tof import VL53L1XToF
         from .perception.grounding import GeminiGrounder
         from .tools.joint_calib import CALIB_PATH, apply_calibration
@@ -122,9 +123,24 @@ def build_app(cfg: Config, *, text: bool, offline: bool, tts: bool = True,
             raise SystemExit(f"No joint calibration ({CALIB_PATH}). Run: "
                              f"python -m jarvis_arm.tools.joint_calib --port {cfg.servo_bus.port}")
         bus = FeetechServoBus(cfg.servo_bus.port, cfg.servo_bus.baudrate)
-        camera = OpenCVCamera(cfg.camera.index, cfg.camera.width, cfg.camera.height)
-        tof = VL53L1XToF()
-        # pixel_to_table stays None until camera calibration + FK exist.
+        camera = open_camera(cfg)
+        t = cfg.tof
+        tof = VL53L1XToF(t.i2c_bus, t.address, t.roi, t.timing_budget_ms, t.offset_mm)
+        try:
+            tof.start()
+        except RuntimeError as e:
+            # Picks then refuse ("ToF sees only the table"); everything else works.
+            log.error("ToF unavailable, picking disabled: %s", e)
+        cam_cal = camera_calib.load()
+        if cam_cal is None or cam_cal.T_gripper_cam is None:
+            # Without it every detection lands in the wrong place on the table.
+            log.warning("camera not calibrated (%s): picks are disabled until "
+                        "python -m jarvis_arm.tools.camera_calib is run", camera_calib.CALIB_PATH)
+        else:
+            from .arm.kinematics import ARM_JOINTS
+            pixel_to_table = camera_calib.make_pixel_to_table(
+                cam_cal, lambda: [controller.joint_positions()[n] for n in ARM_JOINTS],
+                cfg.workspace.table_z_m, cfg.camera.width, cfg.camera.height)
 
     if gemini_vision or cfg.mode == "hardware":
         from .perception.grounding import GeminiGrounder

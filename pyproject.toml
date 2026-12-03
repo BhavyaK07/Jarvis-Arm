@@ -31,6 +31,9 @@ vision = [
 hw = [
     "pyserial>=3.5",
     "feetech-servo-sdk>=1.0",     # scservo_sdk; used by drivers/servo_bus.py
+    # gripper ToF (drivers/tof.py) over the Pi's I2C; Blinka only installs/works on Linux boards
+    "adafruit-blinka>=8.0; platform_system == 'Linux'",
+    "adafruit-circuitpython-vl53l1x>=1.2; platform_system == 'Linux'",
 ]
 sim = [
     "mujoco>=3.2",

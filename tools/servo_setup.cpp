@@ -82,14 +82,14 @@ void build_reading_packet(uint8_t* packet, uint8_t header1, uint8_t header2, uin
   packet[7] = calculate_checksum( packet, packetLengthRead );
 }
 
-void ping_packet_builder(uint8_t* packet, uint8_t header1, uint8_t header2, uint8_t ID, uint8_t param1, uint8_t param2) {
-  packet[0] = header1;
-  packet[1] = header2;
+void ping_packet_builder(uint8_t* packet, uint8_t ID) {
+  packet[0] = 0xFF;
+  packet[1] = 0xFF;
   packet[2] = ID;
   packet[3] = 2;
-  packet[4] = STS_READ;
+  packet[4] = 0x01;
   packet[5] = 0;
-  packet[5] = calculate_checksum( packet, packetLengthPing );
+  packet[5] = calculate_checksum( packet[], packetLengthPing-3 );
 }
 
 void servo_position( uint8_t* packet, uint8_t servoID ) {
@@ -147,8 +147,9 @@ void loop() {
     servoSerial.flush();
     
     read_packet_decode( rxPacket, CUTOFF_TIME_MILLIS );
-    uint8_t pos = position_from_rx( rxPacket );
+    unsigned int pos = position_from_rx( rxPacket );
 
     Serial.printf( "SERVO %d: %d\n", i, pos );
+    delay(100);
   }
 }

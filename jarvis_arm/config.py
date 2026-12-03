@@ -81,9 +81,18 @@ class GroundingCfg(BaseModel):
 
 
 class CameraCfg(BaseModel):
+    driver: Literal["opencv", "picamera2"] = "opencv"   # opencv = USB/UVC module; picamera2 = Pi ribbon camera
     index: int = 0
     width: int = 1280
     height: int = 720
+
+
+class TofCfg(BaseModel):
+    i2c_bus: int = 1
+    address: int = 0x29
+    roi: int = Field(4, ge=4, le=16)          # SPAD square side: 4 = narrow beam (~7 deg), 16 = full 27 deg
+    timing_budget_ms: Literal[15, 20, 33, 50, 100, 200, 500] = 33
+    offset_mm: int = 0                        # added to every reading (tools/tof_test.py measures it)
 
 
 class ServoBusCfg(BaseModel):
@@ -192,6 +201,7 @@ class Config(BaseModel):
     agent: AgentCfg = AgentCfg()
     grounding: GroundingCfg = GroundingCfg()
     camera: CameraCfg = CameraCfg()
+    tof: TofCfg = TofCfg()
     servo_bus: ServoBusCfg = ServoBusCfg()
     joints: list[JointCfg]
     gripper: GripperCfg = GripperCfg()

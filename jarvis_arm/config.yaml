@@ -65,9 +65,17 @@ grounding:
   log_images: true           # save the exact uploaded frame + annotated copy per call
 
 camera:
-  index: 0
+  driver: opencv             # opencv = USB/UVC module (32x32 UVC); picamera2 = Pi ribbon-cable camera
+  index: 0                   # opencv only: which /dev/video*
   width: 1280
   height: 720
+
+# VL53L1X in the gripper (drivers/tof.py). Check it with: python -m jarvis_arm.tools.tof_test
+tof:
+  i2c_bus: 1
+  roi: 4                     # 4x4 SPADs = narrow beam like the sim's; 16 = the full 27 deg cone
+  timing_budget_ms: 33
+  offset_mm: 0               # set from tof_test --target-mm
 
 servo_bus:
   port: /dev/ttyACM0         # macOS: /dev/cu.usbmodem*  (Waveshare adapter)
