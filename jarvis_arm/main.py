@@ -115,6 +115,12 @@ def build_app(cfg: Config, *, text: bool, offline: bool, tts: bool = True,
         from .drivers.servo_bus import FeetechServoBus
         from .drivers.tof import VL53L1XToF
         from .perception.grounding import GeminiGrounder
+        from .tools.joint_calib import CALIB_PATH, apply_calibration
+        # Uncalibrated, joint angle 0 is wherever the horn happened to sit: the arm
+        # would drive to the wrong poses. Never move the real arm without it.
+        if not apply_calibration(cfg):
+            raise SystemExit(f"No joint calibration ({CALIB_PATH}). Run: "
+                             f"python -m jarvis_arm.tools.joint_calib --port {cfg.servo_bus.port}")
         bus = FeetechServoBus(cfg.servo_bus.port, cfg.servo_bus.baudrate)
         camera = OpenCVCamera(cfg.camera.index, cfg.camera.width, cfg.camera.height)
         tof = VL53L1XToF()

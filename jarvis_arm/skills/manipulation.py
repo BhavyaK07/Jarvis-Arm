@@ -29,7 +29,7 @@ import numpy as np
 
 from ..arm.kinematics import ARM_JOINTS, GRASP_IN_GRIPPER
 from ..perception.grounding import ALL_OBJECTS
-from ..perception.triangulate import pixel_ray
+from ..perception.triangulate import pixel_ray, triangulate
 from ..world.scene import SceneObject, labels_compatible
 from .registry import SkillResult
 
@@ -42,6 +42,10 @@ HOVER_Z_M = 0.12          # grasp-point height while looking / travelling
 CLEAR_M = 0.03            # fast approach stops this far back along the approach line
 MAX_GRASP_DEPTH_M = 0.04  # never grip deeper than this below an object's top
 PROBE_ABOVE_TABLE_M = 0.02  # the ToF beam is aimed through this point on the object
+LOOK_HEIGHTS_M = (0.22, 0.19, 0.16)   # grasp-point heights for the safe first look at a target
+LOOK_OUTWARD_M = (0.0, 0.04, 0.08)     # ...straight above it, else this much further from the base
+HOVER_MARGIN_M = 0.005      # fingertips this far above a measured top while hovering
+MAX_TRI_MID_M = 0.15        # a triangulated middle higher than this is a bad crossing
 SLOW_DPS = 30
 CLOSE_TIME_S = 1.5           # the jaw stalls on the object, so closing ends on time, not on arrival
 CLOSE_SETTLE_S = 0.4         # telemetry runs at 5 Hz: wait for post-move readings
@@ -59,8 +63,18 @@ GUARD = {"gripper": 25.0}
 DEFAULT_NEIGHBOUR_R_M = 0.04   # assumed radius of a neighbour we have no width for
 # Preference order. Square-ish objects are only gripped well face-on, so the
 # square-on rolls come first; diagonal ones only when nothing else is clear.
+# +-90 come before 0: most approaches are tilted toward the base, and at roll 0
+# that tilt lies ACROSS the jaws, so the pads meet a tall object's sides at an
+# angle - fixed pad at its tip, moving pad at its top corner. That diagonal
+# pinch twisted the 9 cm can into the table (~17 N) and the arm overloaded
+# lifting it (2026-11-30). At +-90 the tilt is along the hinge and the pads
+# stay parallel to the object's sides (~5 N). That is the STOCK jaw's order
+# (FingerGeom.rolls); the soft Fin-Ray fins conform to the tilt and bumped
+# objects far more often at +-90 (3/19 vs 13/19 on the same trials), so they
+# keep roll 0 first.
 # TODO: estimate each object's yaw from the hover image and align to it.
-ROLL_CANDIDATES = (0.0, 90.0, -90.0, 45.0, -45.0, 135.0, -135.0)
+ROLL_CANDIDATES = (90.0, -90.0, 0.0, 45.0, -45.0, 135.0, -135.0)
+ROLLS_ZERO_FIRST = (0.0, 90.0, -90.0, 45.0, -45.0, 135.0, -135.0)
 
 @dataclass(frozen=True)
 class FingerGeom:
@@ -75,23 +89,53 @@ class FingerGeom:
     fixed_inner_x: float
     moving_sweep: tuple[tuple[float, float, float], ...]
     table_clear: float
+    tip_below_grasp: float = 0.016   # how far the fingertips reach below the grasp point
     tof_decides_hold: bool = False   # once lifted, the palm ToF (not the jaw angle) says "holding"
+    # (jaw deg, innermost x of the moving finger below the palm) from the sim
+    # geometry: how far from the fixed finger the moving one is at each opening
+    inner_x_by_deg: tuple[tuple[float, float], ...] = ()
+    rolls: tuple[float, ...] = ()    # wrist-roll preference order (ROLL_CANDIDATES if empty)
 
 
 FINGERS = {
     # stock rigid jaw: from the sim pad geometry
-    "stock": FingerGeom(-0.0105, ((0.072, 0.0, -0.048), (0.053, 0.0, -0.071), (0.035, 0.0, -0.085)), 0.022),
+    "stock": FingerGeom(-0.0105, ((0.072, 0.0, -0.048), (0.053, 0.0, -0.071), (0.035, 0.0, -0.085)), 0.022,
+                        inner_x_by_deg=((10, 0.018), (15, 0.021), (20, 0.024), (25, 0.027), (30, 0.030),
+                                        (35, 0.033), (40, 0.036), (45, 0.039), (50, 0.041), (55, 0.044),
+                                        (60, 0.046), (65, 0.048), (70, 0.056))),
     # XLeRobot Fin-Ray (drivers/finray.py): fin mid-face AND tip at each angle; the
     # fixed fin tip reaches 19 mm below the grasp point
     "finray": FingerGeom(-0.0142, ((0.066, 0.0, -0.053), (0.097, 0.0, -0.066), (0.049, 0.0, -0.069),
                                    (0.072, 0.0, -0.094), (0.027, 0.0, -0.077), (0.037, 0.0, -0.109)), 0.025,
-                         tof_decides_hold=True),
+                         tip_below_grasp=0.019, tof_decides_hold=True, rolls=ROLLS_ZERO_FIRST,
+                         inner_x_by_deg=((10, 0.014), (15, 0.016), (20, 0.017), (25, 0.019), (30, 0.021),
+                                         (35, 0.023), (40, 0.026), (45, 0.028), (50, 0.030), (55, 0.033),
+                                         (60, 0.037), (65, 0.042), (70, 0.048))),
 }
 
 
 def _fingers(ctx: "SkillContext") -> FingerGeom:
     return FINGERS[ctx.cfg.gripper.fingers]
+
+
+def _rolls(ctx: "SkillContext") -> tuple[float, ...]:
+    return _fingers(ctx).rolls or ROLL_CANDIDATES
+
+
+def _opening_for(ctx: "SkillContext", far_x: float) -> float:
+    """Narrowest jaw angle that keeps the moving finger JAW_OPEN_MARGIN_M beyond
+    an object whose far side is at gripper-frame x = far_x. A jaw opened wider
+    than needed swings a long way and hits the object hard while it closes:
+    that tipped tall narrow objects (the 9 cm can, 2026-11-30)."""
+    pre = ctx.cfg.gripper.pregrasp_deg
+    for deg, x in _fingers(ctx).inner_x_by_deg:
+        if deg >= pre:
+            break
+        if x >= far_x + JAW_OPEN_MARGIN_M:
+            return float(deg)
+    return pre
 FINGER_GAP_M = 0.003             # leave this between the object and the fixed finger
+JAW_OPEN_MARGIN_M = 0.008        # moving finger this far beyond the object while descending onto it
 DEFAULT_WIDTH_M = 0.04           # assumed object width if the camera can't measure it
 JAW_CLEARANCE_M = 0.02    # gap to keep between the moving finger's sweep and a neighbour's edge
 TOF_HELD_MAX_MM = 60       # palm ToF reading that means "an object is between the fingers"
@@ -157,8 +201,9 @@ class Approach:
     same line) and the descent all aimed at the target."""
 
     def __init__(self, ctx: "SkillContext", x: float, y: float, z: float, pitch_deg: float,
-                 roll_deg: float = 0.0):
-        self.ctx, self.pitch, self.roll = ctx, pitch_deg, roll_deg
+                 roll_deg: float | None = None):
+        self.ctx, self.pitch = ctx, pitch_deg
+        self.roll = _rolls(ctx)[0] if roll_deg is None else roll_deg
         self.target = np.array([x, y, z], float)
         az, p = math.atan2(y, x), math.radians(pitch_deg)
         self.a = np.array([math.cos(p) * math.cos(az), math.cos(p) * math.sin(az), math.sin(p)])
@@ -168,52 +213,63 @@ class Approach:
              hover_z: float = HOVER_Z_M, min_hover_z: float | None = None,
              avoid: list[tuple[float, float, float]] = ()) -> "Approach | None":
         """Steepest pitch for which the target AND a hover point on its line are
-        reachable. Prefers a high hover (wide camera view); objects close to the
-        base can only be approached from a lower one."""
-        kin = ctx.controller.kin
+        reachable, at the most preferred wrist roll (see ROLL_CANDIDATES and
+        `avoid`). Prefers a high hover (wide camera view); objects close to the
+        base can only be approached from a lower one. Reachability is checked at
+        the roll actually used: the grasp point sits 2 cm off the roll axis, so a
+        point reachable at one roll may not be at another."""
         low = max(z + 0.05, min_hover_z or 0.0)
-        hovers = [h for h in (hover_z, hover_z - 0.02, hover_z - 0.04) if h >= low] or [max(low, hover_z)]
-        for p in kin.PITCH_LADDER:
+        # highest first; the lowest allowed height itself is a candidate too, so a
+        # steep pitch is kept whenever ANY safe hover is reachable at it
+        hovers = sorted({h for h in (hover_z, hover_z - 0.02, hover_z - 0.04, low) if h >= low}, reverse=True)
+        for p in ctx.controller.kin.PITCH_LADDER:
             ap = cls(ctx, x, y, z, p)
-            try:
-                kin.ik(*ap.target, p, tool="grasp")
-            except Exception:  # noqa: BLE001 - Unreachable: try a shallower pitch
-                continue
-            for h in hovers:
-                try:
-                    kin.ik(*ap.at_height(h), p, tool="grasp")
+            for roll in ap.ranked_rolls(avoid):
+                ap.roll = roll
+                h = next((h for h in hovers if ap.reachable(ap.at_height(h))), None)
+                if h is not None:
                     ap.hover_z = h
-                    ap.choose_roll(avoid)
                     return ap
-                except Exception:  # noqa: BLE001
-                    continue
         return None
 
-    def choose_roll(self, avoid: list[tuple[float, float, float]]) -> None:
-        """First roll (in preference order) whose moving-finger sweep stays
-        JAW_CLEARANCE_M from the edge of every (x, y, radius) in `avoid`;
-        else the clearest one."""
-        if not avoid:
-            return
+    def reachable(self, point: np.ndarray, roll: float | None = None) -> bool:
+        try:
+            self.ctx.controller.kin.ik(*point, self.pitch, self.roll if roll is None else roll, tool="grasp")
+            return True
+        except Exception:  # noqa: BLE001 - Unreachable
+            return False
+
+    def ranked_rolls(self, avoid: list[tuple[float, float, float]]) -> list[float]:
+        """Wrist rolls at which the target is reachable, best first: in
+        ROLL_CANDIDATES order, except that rolls whose moving-finger sweep comes
+        within JAW_CLEARANCE_M of the edge of a neighbour (x, y, radius) in
+        `avoid` go last, clearest first."""
         from ..arm.kinematics import fk_frames, transform
         kin = self.ctx.controller.kin
-        best, best_score = self.roll, -1.0
-        for roll in ROLL_CANDIDATES:
-            if not kin.lo[4] <= roll <= kin.hi[4]:
-                continue
+        ok, crowded = [], []
+        for roll in _rolls(self.ctx):
             try:
                 sol = kin.ik(*self.target, self.pitch, roll, tool="grasp")
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - out of range or unreachable at this roll
+                continue
+            if not avoid:
+                ok.append(roll)
                 continue
             g = fk_frames(sol.q_deg)["wrist_roll"]
             sweep = [(g @ transform(None, p))[:3, 3] for p in _fingers(self.ctx).moving_sweep]
             score = min(math.hypot(j[0] - ax, j[1] - ay) - ar for j in sweep for ax, ay, ar in avoid)
-            if score >= JAW_CLEARANCE_M:
+            (ok if score >= JAW_CLEARANCE_M else crowded).append((roll, score))
+        if avoid:
+            ok = [r for r, _ in ok] + [r for r, _ in sorted(crowded, key=lambda rs: -rs[1])]
+        return ok
+
+    def choose_roll(self, avoid: list[tuple[float, float, float]]) -> None:
+        """Re-pick the roll (e.g. after a closer look at the neighbours), keeping
+        the current hover reachable."""
+        for roll in self.ranked_rolls(avoid):
+            if self.reachable(self.hover(), roll):
                 self.roll = roll
                 return
-            if score > best_score:
-                best, best_score = roll, score
-        self.roll = best
 
     hover_z: float = HOVER_Z_M
 
@@ -257,11 +313,14 @@ def _fresh_frame(ctx: "SkillContext"):
 
 
 def _relocate(ctx: "SkillContext", obj: SceneObject, x: float, y: float, z_plane: float,
-              measure: list | None = None) -> tuple[float, float] | None:
+              measure: list | None = None, measure_z: float | None = None) -> tuple[float, float] | None:
     """Look again from the current pose; return the detection of `obj` nearest
     the current estimate, projected onto the plane at height z_plane. If
     `measure` is a list, the object's width (m, from its bounding box) is
-    appended to it when available."""
+    appended to it when available, measured on the plane at measure_z (default
+    z_plane). Seen from above, the box's outline is the object's TOP edge (the
+    nearest part looks biggest), so measure there: projected onto the
+    mid-height plane, the 40 mm can measured 71 mm (2026-11-30)."""
     if ctx.pixel_to_table is None:
         return None
     frame = _fresh_frame(ctx)
@@ -282,7 +341,8 @@ def _relocate(ctx: "SkillContext", obj: SceneObject, x: float, y: float, z_plane
             best, best_d, best_det = xy, dist, d
     if measure is not None and best_det is not None and best_det.box_px:
         x1, y1, x2, y2 = best_det.box_px
-        c = [ctx.pixel_to_table(u, v, z_plane) for u, v in ((x1, y1), (x2, y1), (x1, y2))]
+        mz = z_plane if measure_z is None else measure_z
+        c = [ctx.pixel_to_table(u, v, mz) for u, v in ((x1, y1), (x2, y1), (x1, y2))]
         if all(c):
             sides = [math.dist(c[0], c[1]), math.dist(c[0], c[2])]
             measure.append(min(sides))
@@ -377,10 +437,51 @@ def _neighbours(ctx: "SkillContext", *exclude: SceneObject | None) -> list[tuple
             if o.id not in skip and o.status in ("on_table", "placed")]
 
 
+def _look_from_above(ctx: "SkillContext", obj: SceneObject, x: float, y: float):
+    """Before going anywhere near the object, look at it from high above it
+    (clear of anything on the table) and triangulate with the scan's view: its
+    real centre and height. Returns (x, y, height) or None."""
+    table = _table(ctx)
+    r = math.hypot(x, y)
+    c = None
+    # Straight above first; close to the base those points are out of reach, so
+    # then from further out, looking back in (the camera's view is wide enough).
+    for out in LOOK_OUTWARD_M:
+        lx, ly = x * (r + out) / r, y * (r + out) / r
+        if not any(ctx.controller.move_tool(lx, ly, table + z, pitch_deg=None, tool="grasp").ok
+                   for z in LOOK_HEIGHTS_M):
+            continue
+        _xy, ray = _look_around(ctx, obj, x, y, table + PROBE_ABOVE_TABLE_M)
+        if (c := triangulate(obj.ray, ray)) is not None:
+            break
+    if c is None or not 0.004 < c.point[2] - table < MAX_TRI_MID_M:
+        return None
+    log.info("%s from above: (%.3f, %.3f), about %.0f mm tall (views %.0f deg apart, %.1f mm gap)",
+             obj.label, c.point[0], c.point[1], 2000 * (c.point[2] - table), c.angle_deg, c.gap_m * 1000)
+    return float(c.point[0]), float(c.point[1]), 2 * (float(c.point[2]) - table)
+
+
 def pick(ctx: "SkillContext", obj: SceneObject) -> SkillResult:
     g, table = ctx.cfg.gripper, _table(ctx)
     x, y = obj.x, obj.y
-    ap = Approach.plan(ctx, x, y, table + PROBE_ABOVE_TABLE_M, avoid=_neighbours(ctx, obj))
+    # 0. Safe first look: its height decides how high the hover must be, so the
+    #    fingertips don't clip a tall object on the way in (they knocked over a
+    #    9 cm can and froze the arm on an elbow overload: 2026-11-30).
+    # Only the HEIGHT is used: re-aiming at the triangulated centre made cup grasps
+    # worse (the grasp offsets are tuned on the old position flow, see HANDOFF).
+    est_h = None
+    if (seen := _look_from_above(ctx, obj, x, y)) is not None:
+        est_h = seen[2]
+    if est_h is not None:
+        clear = table + est_h + _fingers(ctx).tip_below_grasp + HOVER_MARGIN_M
+        ap = Approach.plan(ctx, x, y, table + PROBE_ABOVE_TABLE_M, hover_z=max(HOVER_Z_M, clear),
+                           min_hover_z=clear, avoid=_neighbours(ctx, obj))
+        if ap is None:
+            return SkillResult(False, f"the {obj.label} is about {est_h * 100:.0f} cm tall and I can't get above "
+                                      f"it safely from here; ask the user to move it closer to the middle of "
+                                      f"the table, then rescan", {"height_m": round(est_h, 3)})
+    else:
+        ap = Approach.plan(ctx, x, y, table + PROBE_ABOVE_TABLE_M, avoid=_neighbours(ctx, obj))
     if ap is None:
         return SkillResult(False, f"pick failed: no reachable approach to the {obj.label} at ({x:.2f}, {y:.2f})")
     r = ctx.controller.set_gripper(g.pregrasp_deg)
@@ -395,10 +496,6 @@ def pick(ctx: "SkillContext", obj: SceneObject) -> SkillResult:
     if xy:
         x, y = xy
         ap.retarget(x, y)
-    # (Triangulating scan + close-up rays gives the true centre of tall objects
-    # - perception/triangulate.py, exact in sim - but using it to re-aim here made
-    # Fin-Ray cup grasps worse and didn't move the 50-trial rate: not wired in yet.
-    # See notes/HANDOFF.md, 2026-11-30.)
     ap.choose_roll(_neighbours(ctx, obj))
     if err := ap.move(ap.hover()):
         return SkillResult(False, f"pick failed re-aiming at the {obj.label}: {err}")
@@ -414,7 +511,7 @@ def pick(ctx: "SkillContext", obj: SceneObject) -> SkillResult:
     #    of what it sees, so project onto the object's MID-height plane. Also
     #    measure its width from the bounding box (at its top, nearest the camera).
     widths: list[float] = []
-    if xy := _relocate(ctx, obj, x, y, (top + table) / 2, measure=widths):
+    if xy := _relocate(ctx, obj, x, y, (top + table) / 2, measure=widths, measure_z=top):
         if math.hypot(xy[0] - x, xy[1] - y) > 0.004:
             x, y = xy
     width = widths[0] if widths else DEFAULT_WIDTH_M
@@ -432,8 +529,20 @@ def pick(ctx: "SkillContext", obj: SceneObject) -> SkillResult:
     if shift > 0.001:
         close_axis = ap.closing_axis()
         ap.target = ap.target + close_axis * shift
+    else:
+        want_x = GRASP_IN_GRIPPER[0]
+    # Open only as wide as this object needs: less swing, softer contact.
+    opening = _opening_for(ctx, want_x + width / 2)
+    log.info("%s: %.0f mm wide, jaw opened to %.0f deg", obj.label, width * 1000, opening)
+    if opening < g.pregrasp_deg:
+        ctx.controller.set_gripper(opening)
 
-    # 4. Approach along the line: fast to just short of it, then slow and guarded.
+    # 4. Approach along the line: back to its hover first (the ToF reading may
+    #    have been taken from a point slid sideways, and cutting straight from
+    #    there to below the object's top swept a Fin-Ray fin through the 9 cm can,
+    #    2026-11-30), then fast to just short of the object, then slow and guarded.
+    if err := ap.move(ap.hover()):
+        return SkillResult(False, f"pick failed lining up on the {obj.label}: {err}")
     if err := ap.move(ap.back(CLEAR_M)):
         return SkillResult(False, f"pick failed approaching the {obj.label}: {err}")
     if err := ap.move(ap.target, slow=True):
@@ -445,7 +554,7 @@ def pick(ctx: "SkillContext", obj: SceneObject) -> SkillResult:
     if err := _close_compliant(ctx, ap):
         return SkillResult(False, f"pick failed while closing on the {obj.label}: {err}")
     time.sleep(0.3)
-    if _gripper_deg(ctx) > g.pregrasp_deg - 20:
+    if _gripper_deg(ctx) > opening - min(20.0, 0.4 * opening):
         # The jaw barely moved: it is jammed against something, not gripping.
         ctx.controller.set_gripper(g.pregrasp_deg)
         ap.move(ap.hover())
@@ -593,3 +702,4 @@ def handover(ctx: "SkillContext", held: SceneObject) -> SkillResult:
             how = "felt you take it" if ans == "<poll>" else f"you said '{ans}'"
             return SkillResult(True, f"handed over {held.id} ({held.label}); {how}")
     return SkillResult(False, f"nobody took the {held.label} within {h.timeout_s:.0f}s; still holding it")
+

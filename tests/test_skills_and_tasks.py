@@ -188,3 +188,20 @@ def test_hold_check_trusts_the_tof_for_finray_once_lifted():
     assert _holding(ctx("stock", 10, 300), lifted=True)
     assert _holding(ctx("stock", 1, 40), lifted=True)
     assert not _holding(ctx("stock", 1, 300), lifted=True)
+
+
+def test_jaw_opens_only_as_wide_as_the_object_needs():
+    """A narrow object gets a narrow opening (short, gentle swing); anything too
+    wide for the table falls back to the full pre-grasp opening."""
+    from jarvis_arm.config import load_config
+    from jarvis_arm.skills.manipulation import FINGERS, JAW_OPEN_MARGIN_M, _opening_for
+
+    for fingers in ("stock", "finray"):
+        cfg = load_config()
+        cfg.gripper.fingers = fingers
+        ctx = SimpleNamespace(cfg=cfg)
+        table = dict(FINGERS[fingers].inner_x_by_deg)
+        narrow, wide = _opening_for(ctx, 0.015), _opening_for(ctx, 0.03)
+        assert narrow < wide <= cfg.gripper.pregrasp_deg
+        assert table[narrow] >= 0.015 + JAW_OPEN_MARGIN_M           # the moving finger clears it
+        assert _opening_for(ctx, 0.2) == cfg.gripper.pregrasp_deg     # too wide: open fully

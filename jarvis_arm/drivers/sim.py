@@ -488,10 +488,18 @@ class SimGrounder:
             box = None
             if boxes:
                 c = o["cfg"]
-                hx, hy, hz = (c.size if c.shape == "box" else
-                              [c.size[0], c.size[0], c.half_height])
-                corners = [o["pos"] + o["R"] @ np.array([sx * hx, sy * hy, sz * hz])
-                           for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
+                if c.shape == "box":
+                    hx, hy, hz = c.size
+                    local = [np.array([sx * hx, sy * hy, sz * hz])
+                             for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
+                else:
+                    # points on the actual rims: a real detector boxes the visible
+                    # cylinder tightly (square corners made cups ~40% too wide and
+                    # misplaced every cylinder grasp: 2026-11-30)
+                    r, hz = c.size[0], c.half_height
+                    local = [np.array([r * math.cos(t), r * math.sin(t), sz * hz])
+                             for t in np.linspace(0, 2 * math.pi, 24, endpoint=False) for sz in (-1, 1)]
+                corners = [o["pos"] + o["R"] @ p for p in local]
                 pts = [p for p in (self._project(cn, T, intr) for cn in corners) if p]
                 if pts:
                     us, vs = zip(*pts)

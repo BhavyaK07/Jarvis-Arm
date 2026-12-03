@@ -82,7 +82,8 @@ servo_bus:
 # SO-101 joint map. offset_ticks = raw tick at joint angle 0; sign = +1/-1.
 # Joint angles follow the SO-101 MuJoCo model ("new calibration": 0 = middle of
 # each joint's range; +X forward, +pan turns toward -Y). Real-arm calibration
-# (tools/joint_calib, TODO) fills offset_ticks/sign so the real arm MATCHES the sim.
+# (python -m jarvis_arm.tools.joint_calib) writes calib/joints.yaml, which overrides
+# offset_ticks/sign/limits on the real arm so it MATCHES the sim.
 # Limits are in joint degrees and sit at/inside the MJCF ranges.
 joints:
   - {name: shoulder_pan,  id: 1, offset_ticks: 2048, sign: 1,  min_deg: -110, max_deg: 110}
