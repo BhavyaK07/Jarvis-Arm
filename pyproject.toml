@@ -51,7 +51,7 @@ jarvis = "jarvis_arm.main:main"
 include = ["jarvis_arm*"]
 
 [tool.setuptools.package-data]
-jarvis_arm = ["config.yaml"]
+jarvis_arm = ["config.yaml", "arm/gripper_points_*.npz"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

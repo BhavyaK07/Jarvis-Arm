@@ -300,7 +300,7 @@ class Kinematics:
             if np.linalg.norm(r[:3]) < 1e-5 and np.linalg.norm(r[3:]) < 1e-5 or lam > 1e6:
                 break
         q_deg = [*np.degrees(q).tolist(), roll]
-        p, a = fk(q_deg, tool)
+        p, a = fk(q_deg, tool, self.tools)
         outward = a[0] * target_p[0] + a[1] * target_p[1] >= -1e-6 or abs(a[2]) > 0.999
         ang = abs(pitch_of(a) - math.degrees(pitch)) if outward else 180.0
         return IKSolution(q_deg, float(np.linalg.norm(p - target_p)), ang, it)

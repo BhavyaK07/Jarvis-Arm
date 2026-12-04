@@ -31,6 +31,8 @@ from ..arm.kinematics import ARM_JOINTS, GRASP_IN_GRIPPER
 from ..perception.grounding import ALL_OBJECTS
 from ..perception.triangulate import pixel_ray, triangulate
 from ..world.scene import SceneObject, labels_compatible
+from . import side_grasp
+from .scan import _look
 from .registry import SkillResult
 
 if TYPE_CHECKING:
@@ -55,12 +57,23 @@ CLOSE_EASE_MAX_M = 0.005     # more than this and the object slides out of the f
 SETTLE_S = 0.3
 MAX_REFINE_SHIFT_M = 0.06 # a re-detection further than this from the estimate is a different object
 DEFAULT_TARGET_H_M = 0.05 # assumed height of a place target we haven't measured
+PLACE_NUDGE_MAX_M = 0.025  # release up to this far off a wide target's centre if the centre is out of reach
+PLACE_NUDGE_FRAC = 0.4     # ...and at most this fraction of its (over-estimated) radius
+PLACE_LAND_TOL_M = 0.04    # a placed object's centre this close to the release point counts as placed
+PLACE_LAND_FRAC = 0.35     # ...or within this fraction of a wide target's (over-estimated) width
+PLACE_LOOK_M = 0.25        # after letting go, look this far around for where it went
+PLACE_RELOOK_UP_M = (0.04, 0.08)   # ...and if hidden by the jaw, again from this much higher up the line
+# Pitches a re-planned or off-centre place may use. A held object lowered along a
+# shallow line (pitch -50, wrist rolled 135) was flung out of the bowl on release
+# (eval trial 40, 2026-12-02); before, that place just failed with "no approach".
+PLACE_STEEP_PITCHES = (-90.0, -80.0, -70.0, -60.0)
 # Guarded approach: a finger landing on a rim shoves the gripper joint (load
 # guard); anything else blocking the arm makes a joint stop short (stall guard).
 # Arm-joint LOADS are not used: on this arm gravity alone swings them by >100%
 # between nearby poses (false alarms in sim).
 GUARD = {"gripper": 25.0}
 DEFAULT_NEIGHBOUR_R_M = 0.04   # assumed radius of a neighbour we have no width for
+DEFAULT_NEIGHBOUR_H_M = 0.10   # ...and height, if we haven't measured it
 # Preference order. Square-ish objects are only gripped well face-on, so the
 # square-on rolls come first; diagonal ones only when nothing else is clear.
 # +-90 come before 0: most approaches are tilted toward the base, and at roll 0
@@ -137,6 +150,8 @@ def _opening_for(ctx: "SkillContext", far_x: float) -> float:
 FINGER_GAP_M = 0.003             # leave this between the object and the fixed finger
 JAW_OPEN_MARGIN_M = 0.008        # moving finger this far beyond the object while descending onto it
 DEFAULT_WIDTH_M = 0.04           # assumed object width if the camera can't measure it
+BODY_CLEARANCE_M = 0.005  # any part of the gripper (full model) closer than this to a neighbour: last resort
+SELF_CLEARANCE_M = 0.003       # arm vs itself (gripper_model.self_clearance) at any planned pose
 JAW_CLEARANCE_M = 0.02    # gap to keep between the moving finger's sweep and a neighbour's edge
 TOF_HELD_MAX_MM = 60       # palm ToF reading that means "an object is between the fingers"
 LIFT_CHECK_M = 0.02        # first part of the lift is guarded: a jaw caught on a neighbour stalls it
@@ -211,59 +226,137 @@ class Approach:
     @classmethod
     def plan(cls, ctx: "SkillContext", x: float, y: float, z: float,
              hover_z: float = HOVER_Z_M, min_hover_z: float | None = None,
-             avoid: list[tuple[float, float, float]] = ()) -> "Approach | None":
+             avoid: list[tuple[float, float, float, float]] = (),
+             pitches: tuple[float, ...] | None = None) -> "Approach | None":
         """Steepest pitch for which the target AND a hover point on its line are
         reachable, at the most preferred wrist roll (see ROLL_CANDIDATES and
         `avoid`). Prefers a high hover (wide camera view); objects close to the
         base can only be approached from a lower one. Reachability is checked at
         the roll actually used: the grasp point sits 2 cm off the roll axis, so a
         point reachable at one roll may not be at another."""
-        low = max(z + 0.05, min_hover_z or 0.0)
+        ap = cls(ctx, x, y, z, ctx.controller.kin.PITCH_LADDER[0])
+        ap.limits = (hover_z, min_hover_z, list(avoid))
+        ap.pitches = pitches
+        for p, roll, h in ap._options():
+            ap._set(ap.target, p, roll, h)
+            if ap.reachable(ap.hover()):
+                return ap
+        return None
+
+    # (hover_z, min_hover_z, avoid) the approach was planned with: re-planning keeps them
+    limits: tuple[float, float | None, list] = (HOVER_Z_M, None, [])
+    pitches: tuple[float, ...] | None = None     # allowed pitches (None: the whole PITCH_LADDER)
+
+    def _options(self):
+        """(pitch, roll, hover_z) candidates for the current target, best first:
+        steepest pitch, then roll preference, then highest hover. The target is
+        reachable at each; the hover is only a candidate (check it)."""
+        hover_z, min_hover_z, avoid = self.limits
+        low = max(self.target[2] + 0.05, min_hover_z or 0.0)
         # highest first; the lowest allowed height itself is a candidate too, so a
         # steep pitch is kept whenever ANY safe hover is reachable at it
         hovers = sorted({h for h in (hover_z, hover_z - 0.02, hover_z - 0.04, low) if h >= low}, reverse=True)
-        for p in ctx.controller.kin.PITCH_LADDER:
-            ap = cls(ctx, x, y, z, p)
-            for roll in ap.ranked_rolls(avoid):
-                ap.roll = roll
-                h = next((h for h in hovers if ap.reachable(ap.at_height(h))), None)
-                if h is not None:
-                    ap.hover_z = h
-                    return ap
-        return None
+        for p in self.pitches or self.ctx.controller.kin.PITCH_LADDER:
+            probe = Approach(self.ctx, *self.target, p)
+            for roll in probe.ranked_rolls(avoid):
+                for h in hovers:
+                    yield p, roll, h
+
+    def _set(self, target: np.ndarray, pitch: float, roll: float, hover_z: float) -> None:
+        limits, pitches = self.limits, self.pitches
+        self.__init__(self.ctx, *target, pitch, roll)
+        self.hover_z, self.limits, self.pitches = hover_z, limits, pitches
+
+    def adapt(self, prepare=None, also=()) -> bool:
+        """Make sure this approach still works for the current target; if not,
+        re-plan it (pitch, roll, hover) within the original limits instead of
+        failing. A target that moved a few mm after a closer look can fall just
+        outside the reach at the old pitch (near the base: 1-7 mm, eval
+        2026-11-30) while another pitch or roll reaches it fine.
+
+        `prepare(ap)` adjusts the target for a candidate (e.g. the grasp shift
+        along its closing axis); `also` are extra points `f(ap)` that must be
+        reachable too. Returns False, with the approach unchanged, if nothing works."""
+        base = self.target.copy()
+        current = (self.pitch, self.roll, self.hover_z)
+
+        def works(p: float, roll: float, h: float) -> bool:
+            self._set(base, p, roll, h)
+            if prepare is not None:
+                prepare(self)
+            return all(self.reachable(q) for q in (self.target, self.hover(), *(f(self) for f in also)))
+
+        if works(*current):
+            return True
+        for cand in self._options():
+            if cand != current and works(*cand):
+                log.info("re-planned the approach: pitch %.0f roll %.0f hover %.2f (was %.0f / %.0f / %.2f)",
+                         *cand, *current)
+                return True
+        works(*current)
+        return False
 
     def reachable(self, point: np.ndarray, roll: float | None = None) -> bool:
+        """IK reaches it, without the arm running into itself (gripper_model:
+        forearm vs shoulder, camera mount vs upper arm; both overloaded in sim)."""
+        from ..arm.gripper_model import GripperModel
         try:
-            self.ctx.controller.kin.ik(*point, self.pitch, self.roll if roll is None else roll, tool="grasp")
-            return True
+            sol = self.ctx.controller.kin.ik(*point, self.pitch, self.roll if roll is None else roll, tool="grasp")
         except Exception:  # noqa: BLE001 - Unreachable
             return False
+        return GripperModel.load(self.ctx.cfg.gripper.fingers).self_clearance(sol.q_deg) >= SELF_CLEARANCE_M
 
-    def ranked_rolls(self, avoid: list[tuple[float, float, float]]) -> list[float]:
+    def ranked_rolls(self, avoid: list[tuple[float, float, float, float]]) -> list[float]:
         """Wrist rolls at which the target is reachable, best first: in
         ROLL_CANDIDATES order, except that rolls whose moving-finger sweep comes
-        within JAW_CLEARANCE_M of the edge of a neighbour (x, y, radius) in
-        `avoid` go last, clearest first."""
+        within JAW_CLEARANCE_M of the edge of a neighbour (x, y, radius, top z) in
+        `avoid` go after the clear ones, clearest first, and rolls where ANY part
+        of the gripper (gripper_model: housing, camera, both fingers, jaw open)
+        would touch a neighbour, at the grasp or on the last few cm down, go last.
+
+        The sweep points rank (tuned on eval outcomes); the full model only
+        vetoes. Ranking by the full model's clearance instead pushed the stock
+        jaw off its +-90 rolls onto diagonal ones that missed blocks
+        (stock 30 -> 24/50, Fin-Ray unchanged; eval 2026-12-03)."""
+        from ..arm.gripper_model import GripperModel, Obstacle, clearance
         from ..arm.kinematics import fk_frames, transform
         kin = self.ctx.controller.kin
-        ok, crowded = [], []
+        model = GripperModel.load(self.ctx.cfg.gripper.fingers)
+        obst = [Obstacle(ax, ay, ar, az) for ax, ay, ar, az in avoid]
+        jaw = self.ctx.cfg.gripper.pregrasp_deg
+        ok, crowded, touching = [], [], []
         for roll in _rolls(self.ctx):
             try:
                 sol = kin.ik(*self.target, self.pitch, roll, tool="grasp")
             except Exception:  # noqa: BLE001 - out of range or unreachable at this roll
+                continue
+            if model.self_clearance(sol.q_deg) < SELF_CLEARANCE_M:     # the arm would hit itself
                 continue
             if not avoid:
                 ok.append(roll)
                 continue
             g = fk_frames(sol.q_deg)["wrist_roll"]
             sweep = [(g @ transform(None, p))[:3, 3] for p in _fingers(self.ctx).moving_sweep]
-            score = min(math.hypot(j[0] - ax, j[1] - ay) - ar for j in sweep for ax, ay, ar in avoid)
-            (ok if score >= JAW_CLEARANCE_M else crowded).append((roll, score))
+            score = min(math.hypot(j[0] - ax, j[1] - ay) - ar for j in sweep for ax, ay, ar, _ in avoid)
+            body = math.inf
+            for back in (0.0, CLEAR_M):
+                try:
+                    q = sol.q_deg if not back else kin.ik(*self.back(back), self.pitch, roll, seed_deg=sol.q_deg,
+                                                          tool="grasp").q_deg
+                except Exception:  # noqa: BLE001
+                    continue
+                pts, names = model.world_points(q, jaw, ("gripper", "jaw"))
+                body = min(body, clearance(pts, names, obst, None).dist_m)
+            if body < BODY_CLEARANCE_M:
+                touching.append((roll, body))
+            else:
+                (ok if score >= JAW_CLEARANCE_M else crowded).append((roll, score))
         if avoid:
-            ok = [r for r, _ in ok] + [r for r, _ in sorted(crowded, key=lambda rs: -rs[1])]
+            ok = ([r for r, _ in ok] + [r for r, _ in sorted(crowded, key=lambda rs: -rs[1])]
+                  + [r for r, _ in sorted(touching, key=lambda rs: -rs[1])])
         return ok
 
-    def choose_roll(self, avoid: list[tuple[float, float, float]]) -> None:
+    def choose_roll(self, avoid: list[tuple[float, float, float, float]]) -> None:
         """Re-pick the roll (e.g. after a closer look at the neighbours), keeping
         the current hover reachable."""
         for roll in self.ranked_rolls(avoid):
@@ -296,9 +389,9 @@ class Approach:
         return None if r.ok else r.reason
 
     def retarget(self, x: float, y: float, z: float | None = None) -> None:
-        hz = self.hover_z
-        self.__init__(self.ctx, x, y, self.target[2] if z is None else z, self.pitch, self.roll)
-        self.hover_z = hz
+        """Aim at a new point, keeping pitch/roll/hover (call adapt() to re-plan
+        them if they no longer reach)."""
+        self._set(np.array([x, y, self.target[2] if z is None else z], float), self.pitch, self.roll, self.hover_z)
 
 
 def _fresh_frame(ctx: "SkillContext"):
@@ -313,11 +406,13 @@ def _fresh_frame(ctx: "SkillContext"):
 
 
 def _relocate(ctx: "SkillContext", obj: SceneObject, x: float, y: float, z_plane: float,
-              measure: list | None = None, measure_z: float | None = None) -> tuple[float, float] | None:
+              measure: list | None = None, measure_z: float | None = None,
+              search_m: float | None = None) -> tuple[float, float] | None:
     """Look again from the current pose; return the detection of `obj` nearest
-    the current estimate, projected onto the plane at height z_plane. If
-    `measure` is a list, the object's width (m, from its bounding box) is
-    appended to it when available, measured on the plane at measure_z (default
+    the current estimate, projected onto the plane at height z_plane (None if
+    nothing within `search_m`, default MAX_REFINE_SHIFT_M: further away is
+    another object). If `measure` is a list, the object's width (m, from its
+    bounding box) is appended to it when available, measured on the plane at measure_z (default
     z_plane). Seen from above, the box's outline is the object's TOP edge (the
     nearest part looks biggest), so measure there: projected onto the
     mid-height plane, the 40 mm can measured 71 mm (2026-11-30)."""
@@ -331,7 +426,7 @@ def _relocate(ctx: "SkillContext", obj: SceneObject, x: float, y: float, z_plane
     except Exception as e:  # noqa: BLE001 - vision failing is not fatal here
         log.warning("relocate %s failed: %s", obj.label, e)
         return None
-    best, best_d, best_det = None, MAX_REFINE_SHIFT_M, None
+    best, best_d, best_det = None, search_m or MAX_REFINE_SHIFT_M, None
     for d in dets:
         xy = ctx.pixel_to_table(*d.point_px, z_plane)
         if xy is None:
@@ -376,14 +471,22 @@ def _look_around(ctx: "SkillContext", obj: SceneObject, x: float, y: float,
         dist = math.hypot(xy[0] - x, xy[1] - y)
         if labels_compatible(d.label, obj.label) and dist < best_d:
             if target is not None:
-                others.append(target[1:4])
+                others.append(target[1:5])
             ray = pixel_ray(ctx.pixel_to_table, *d.point_px, _table(ctx))
-            target, best_d = (xy, d.label, xy, width, ray), dist
+            target, best_d = (xy, d.label, xy, width, ray, d.point_px), dist
         else:
-            others.append((d.label, xy, width))
-    for label, xy, width in others:
-        if math.hypot(xy[0] - x, xy[1] - y) > 0.02:      # don't add the target twice
-            ctx.scene.observe(label, xy[0], xy[1], 1.0, width=width)
+            others.append((d.label, xy, width, d.point_px))
+    table = _table(ctx)
+    for label, xy, width, px in others:
+        if math.hypot(xy[0] - x, xy[1] - y) <= 0.02:     # don't add the target twice
+            continue
+        o = ctx.scene.observe(label, xy[0], xy[1], 1.0, width=width)
+        # A neighbour the scan saw from elsewhere: two views give its height, so
+        # planning needn't assume every unmeasured neighbour is 10 cm tall.
+        if o.height is None and o.ray is not None:
+            c = triangulate(o.ray, pixel_ray(ctx.pixel_to_table, *px, table))
+            if c is not None and 0.004 < c.point[2] - table < MAX_TRI_MID_M:
+                o.est_height = round(2 * (float(c.point[2]) - table), 3)
     return (target[0], target[4]) if target else (None, None)
 
 
@@ -430,10 +533,13 @@ def _tof_probe(ctx: "SkillContext", ap: "Approach") -> np.ndarray | None:
 
 
 # ----------------------------------------------------------------- pick
-def _neighbours(ctx: "SkillContext", *exclude: SceneObject | None) -> list[tuple[float, float, float]]:
-    """(x, y, radius) of every other object on the table."""
+def _neighbours(ctx: "SkillContext", *exclude: SceneObject | None) -> list[tuple[float, float, float, float]]:
+    """(x, y, radius, top z) of every other object on the table (unmeasured
+    heights assumed tall)."""
     skip = {o.id for o in exclude if o is not None}
-    return [(o.x, o.y, o.width / 2 if o.width else DEFAULT_NEIGHBOUR_R_M) for o in ctx.scene.all()
+    table = _table(ctx)
+    return [(o.x, o.y, o.width / 2 if o.width else DEFAULT_NEIGHBOUR_R_M,
+             table + (o.height or o.est_height or DEFAULT_NEIGHBOUR_H_M)) for o in ctx.scene.all()
             if o.id not in skip and o.status in ("on_table", "placed")]
 
 
@@ -469,6 +575,12 @@ def pick(ctx: "SkillContext", obj: SceneObject) -> SkillResult:
     #    9 cm can and froze the arm on an elbow overload: 2026-11-30).
     # Only the HEIGHT is used: re-aiming at the triangulated centre made cup grasps
     # worse (the grasp offsets are tuned on the old position flow, see HANDOFF).
+    # A can or cup may be gripped from the side, which brings the wrist in low on
+    # the base side where the close-up camera can't see: know the whole table
+    # first (and the scan's views let the look from above measure the neighbours).
+    if side_grasp.might_side_grasp(obj.label) and side_grasp.survey_stale(ctx):
+        _look(ctx, ALL_OBJECTS)
+        x, y = obj.x, obj.y
     est_h = None
     if (seen := _look_from_above(ctx, obj, x, y)) is not None:
         est_h = seen[2]
@@ -496,7 +608,10 @@ def pick(ctx: "SkillContext", obj: SceneObject) -> SkillResult:
     if xy:
         x, y = xy
         ap.retarget(x, y)
-    ap.choose_roll(_neighbours(ctx, obj))
+    nb = _neighbours(ctx, obj)
+    ap.limits = (*ap.limits[:2], nb)
+    ap.choose_roll(nb)
+    ap.adapt()                  # the closer look moved the target out of reach at this pitch: re-plan
     if err := ap.move(ap.hover()):
         return SkillResult(False, f"pick failed re-aiming at the {obj.label}: {err}")
     # 2. Put the ToF beam on the approach line through the object: its first hit
@@ -519,6 +634,12 @@ def pick(ctx: "SkillContext", obj: SceneObject) -> SkillResult:
     if math.hypot(x, y) > ctx.cfg.workspace.max_pick_radius_m:      # exact now that the height is known
         ap.move(ap.hover())
         return too_far(obj, math.hypot(x, y), ctx.cfg.workspace.max_pick_radius_m)
+    # Upright cylinders (cans, cups...): grip the middle from the side if the arm
+    # can get there without the fingers touching anything (side_grasp.py).
+    if side_grasp.looks_cylindrical(obj.label, height, width):
+        side = side_grasp.pick(ctx, obj, x, y, top, width)
+        if side is not None:
+            return side
     z_grasp = max(top - min(0.5 * height, MAX_GRASP_DEPTH_M), table + _fingers(ctx).table_clear)
     ap.retarget(x, y, z_grasp)
     # Put the object just inside the FIXED finger, not mid-gap: the moving finger
@@ -526,11 +647,22 @@ def pick(ctx: "SkillContext", obj: SceneObject) -> SkillResult:
     # pressing down on its top edge. Shift the grasp point along the closing axis.
     want_x = _fingers(ctx).fixed_inner_x + width / 2 + FINGER_GAP_M
     shift = GRASP_IN_GRIPPER[0] - want_x
-    if shift > 0.001:
-        close_axis = ap.closing_axis()
-        ap.target = ap.target + close_axis * shift
-    else:
-        want_x = GRASP_IN_GRIPPER[0]
+    if shift <= 0.001:
+        shift, want_x = 0.0, GRASP_IN_GRIPPER[0]
+
+    def shift_in(a: Approach) -> None:
+        if shift:
+            try:
+                a.target = a.target + a.closing_axis() * shift
+            except Exception:  # noqa: BLE001 - unreachable at this pitch/roll: adapt() rejects it
+                pass
+
+    # The lower, shifted grasp point can fall outside the reach at the pitch
+    # chosen for the probe point: re-plan (hover kept clear of the measured top).
+    hz, min_hz, nb = ap.limits
+    ap.limits = (hz, max(min_hz or 0.0, top + _fingers(ctx).tip_below_grasp + HOVER_MARGIN_M), nb)
+    if not ap.adapt(prepare=shift_in, also=(lambda a: a.back(CLEAR_M),)):
+        shift_in(ap)            # nothing reaches: keep the old plan, the move reports why
     # Open only as wide as this object needs: less swing, softer contact.
     opening = _opening_for(ctx, want_x + width / 2)
     log.info("%s: %.0f mm wide, jaw opened to %.0f deg", obj.label, width * 1000, opening)
@@ -584,6 +716,7 @@ def pick(ctx: "SkillContext", obj: SceneObject) -> SkillResult:
 
     ctx.scene.set_status(obj.id, "held", x, y)
     obj.height = round(height, 3)
+    obj.grasp = {"style": "top", "pitch": ap.pitch, "roll": ap.roll}
     return SkillResult(True, f"holding {obj.id} ({obj.label})",
                        {"height_m": obj.height, "width_m": round(width, 3), "gripper_deg": round(_gripper_deg(ctx), 1),
                         "approach_pitch": ap.pitch, "wrist_roll": ap.roll})
@@ -600,8 +733,22 @@ def place(ctx: "SkillContext", held: SceneObject, x: float, y: float, target: Sc
     z_release = surface + hang + 0.015                        # let go ~1.5 cm above the surface
     z_travel = max(HOVER_Z_M, z_release + 0.05)
 
-    ap = Approach.plan(ctx, x, y, z_release, hover_z=z_travel, min_hover_z=z_release + 0.04,
-                       avoid=_neighbours(ctx, held, target))
+    if (held.grasp or {}).get("style") == "side":
+        res = side_grasp.place(ctx, held, x, y, target, where, surface)
+        if isinstance(res, SkillResult):
+            return res
+        return _check_landed(ctx, held, x, y, target, where, surface, held_h, ap=None)
+    avoid = _neighbours(ctx, held, target)
+    ap = None
+    for dx, dy in _place_nudges(x, y, target):
+        # the centre at any pitch (as always); off-centre only from steeply above
+        steep = None if (dx, dy) == (0.0, 0.0) else PLACE_STEEP_PITCHES
+        if ap := Approach.plan(ctx, x + dx, y + dy, z_release, hover_z=z_travel,
+                               min_hover_z=z_release + 0.04, avoid=avoid, pitches=steep):
+            if dx or dy:
+                log.info("placing %.0f mm off the centre of %s: the centre is out of reach",
+                         math.hypot(dx, dy) * 1000, where)
+            break
     if ap is None:
         return SkillResult(False, f"place failed: no reachable approach to {where}")
     if err := ap.move(ap.hover()):
@@ -615,7 +762,18 @@ def place(ctx: "SkillContext", held: SceneObject, x: float, y: float, target: Sc
         if xy := _relocate(ctx, target, x, y, mid):
             if math.hypot(xy[0] - x, xy[1] - y) > 0.004:
                 x, y = xy
-                ap.retarget(x, y)
+                if ap.pitch not in PLACE_STEEP_PITCHES:
+                    # (planned shallow for the centre: keep that pitch)
+                    ap.pitches = (ap.pitch,)
+                else:
+                    ap.pitches = PLACE_STEEP_PITCHES
+                for dx, dy in _place_nudges(x, y, target):
+                    ap.retarget(x + dx, y + dy)
+                    if ap.adapt():
+                        x, y = x + dx, y + dy
+                        break
+                else:
+                    ap.retarget(x, y)       # nothing reaches: the move below says why
                 if err := ap.move(ap.hover()):
                     return SkillResult(False, f"place failed re-aiming at {where}: {err}")
     if err := ap.move(ap.target, slow=True):
@@ -627,8 +785,70 @@ def place(ctx: "SkillContext", held: SceneObject, x: float, y: float, target: Sc
     ctx.controller.set_gripper(g.pregrasp_deg)
     time.sleep(0.4)
     ap.move(ap.hover())
+    return _check_landed(ctx, held, x, y, target, where, surface, held_h, ap)
+
+
+def _check_landed(ctx: "SkillContext", held: SceneObject, x: float, y: float, target: SceneObject | None,
+                  where: str, surface: float, held_h: float, ap: "Approach | None") -> SkillResult:
+    # Look where it landed before saying it's done: a released object can bounce
+    # off a rim or tip and roll (eval: "placed" while the can lay 8-19 cm from the
+    # bowl, 2026-11-30..12-02). Without a camera calibration we can't check.
+    if ctx.pixel_to_table is not None:
+        tol = max(PLACE_LAND_TOL_M, PLACE_LAND_FRAC * (target.width or 0.0)) if target is not None \
+            else PLACE_LAND_TOL_M
+        mid = surface + held_h / 2
+        landed = _relocate(ctx, held, x, y, mid, search_m=PLACE_LOOK_M)
+        if landed is None:
+            # right under the jaw the fingers can hide it from the wrist camera:
+            # back further up the line and look again
+            for up in PLACE_RELOOK_UP_M:
+                if not _rise(ctx, ap, up):
+                    if landed := _relocate(ctx, held, x, y, mid, search_m=PLACE_LOOK_M):
+                        break
+        if landed is None:
+            ctx.scene.set_status(held.id, "missing")
+            return SkillResult(False, f"let go of the {held.label} over {where}, but I can't see it there "
+                                      f"now (it may have fallen off); rescan")
+        off = math.hypot(landed[0] - x, landed[1] - y)
+        if off > tol:
+            ctx.scene.set_status(held.id, "on_table", *landed)
+            return SkillResult(False, f"let go of the {held.label} over {where}, but it ended up "
+                                      f"{off * 100:.0f} cm away at ({landed[0]:.2f}, {landed[1]:.2f}); "
+                                      f"rescan and try again", {"x": round(landed[0], 3), "y": round(landed[1], 3)})
+        x, y = landed
     ctx.scene.set_status(held.id, "placed", x, y)
     return SkillResult(True, f"placed {held.id} ({held.label}) on {where}")
+
+
+def _rise(ctx: "SkillContext", ap: "Approach | None", up: float) -> str | None:
+    """Move straight up by `up` (along the approach line if there is one)."""
+    if ap is not None:
+        return ap.move(ap.at_height(ap.hover_z + up))
+    from ..arm.kinematics import fk_frames, pitch_of
+    q = ctx.controller.joint_positions()
+    qa = [q[n] for n in ARM_JOINTS]
+    f = fk_frames(qa, ctx.controller.kin.tools)
+    p, a = f["grasp"][:3, 3], -f["wrist_roll"][:3, 2]
+    r = ctx.controller.move_tool(*(p + [0, 0, up]), pitch_deg=pitch_of(a), roll_deg=qa[4], tool="grasp")
+    return None if r.ok else r.reason
+
+
+def _place_nudges(x: float, y: float, target: SceneObject | None):
+    """Offsets (dx, dy) to try for a release point, centre first. Onto a wide
+    target (the bowl) anywhere near its middle will do, and its centre can be
+    just out of reach near the base (eval 2026-11-30): also try a little further
+    out, then a little further in, along the line from the base. Onto the table
+    or a small target: the centre only."""
+    yield 0.0, 0.0
+    if target is None or not target.width:
+        return
+    room = min(PLACE_NUDGE_MAX_M, PLACE_NUDGE_FRAC * target.width / 2)
+    r = math.hypot(x, y)
+    if room < 0.005 or r < 1e-6:
+        return
+    ux, uy = x / r, y / r
+    for d in (room / 2, room, -room / 2, -room):
+        yield ux * d, uy * d
 
 
 # ----------------------------------------------------------------- handover

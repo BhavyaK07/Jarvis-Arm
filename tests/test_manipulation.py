@@ -204,3 +204,28 @@ def test_finray_cup_into_bowl(finray_rig):
     r = finray_rig.call("place", {"object_id": ids["blue bowl"]})
     assert r.ok, r.message
     assert not finray_rig.ctl.halted
+
+
+def test_place_reports_an_object_that_rolled_away(rig):
+    """Letting go is not placing: if the object ends up somewhere else (bounced off
+    a rim, rolled), place says so instead of claiming success."""
+    ids = rig.ids()
+    assert rig.call("pick", {"object_id": ids["green block"]}).ok
+    block = rig.body("green block")
+    m = rig.world.model
+    adr = m.jnt_qposadr[m.body_jntadr[block]]
+    set_gripper = rig.ctl.set_gripper
+
+    def let_go_and_roll(deg, *a, **k):
+        r = set_gripper(deg, *a, **k)
+        time.sleep(0.3)
+        with rig.world.lock:                      # it rolled 12 cm towards the base
+            q = rig.world.data.qpos
+            q[adr:adr + 3] = [q[adr] - 0.12, q[adr + 1], 0.0125]
+            rig.world.data.qvel[m.body_dofadr[block]:m.body_dofadr[block] + 6] = 0
+        return r
+
+    rig.ctl.set_gripper = let_go_and_roll
+    r = rig.call("place", {"object_id": ids["blue bowl"]})
+    assert not r.ok and "ended up" in r.message, r.message
+    assert rig.ctx.scene.get(ids["green block"]).status == "on_table"

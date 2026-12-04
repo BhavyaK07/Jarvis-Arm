@@ -62,6 +62,8 @@ def _look(ctx: SkillContext, query: str):
     except GroundingError as e:
         return None, f"vision failed: {e}"
     found, skipped = [], 0
+    if query == ALL_OBJECTS:
+        ctx.scene.full_scan_t = time.monotonic()
     for d in detections:
         xy = ctx.pixel_to_table(*d.point_px)
         if xy is None:

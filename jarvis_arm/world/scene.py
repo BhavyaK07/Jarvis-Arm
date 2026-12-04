@@ -21,18 +21,22 @@ class SceneObject:
     last_seen: float = field(default_factory=time.time)
     status: Status = "on_table"
     height: float | None = None                         # metres, once measured (ToF during pick)
+    est_height: float | None = None                     # metres, triangulated from two views (rougher)
     width: float | None = None                          # metres, from the bounding box (an over-estimate)
     aliases: list[str] = field(default_factory=list)   # other names the model used
     # Viewing ray of the last scan/find sighting (two 3-D points, base frame): a
     # second look from elsewhere triangulates the object's centre and height
     # (perception/triangulate.py). Not shown to the planner.
     ray: tuple | None = None
+    # How it is held, while held (skills/side_grasp.py: style, pitch, roll, ...): place
+    # must keep the same gripper orientation or a side-held can would tilt.
+    grasp: dict | None = None
 
     def summary(self) -> dict:
         d = asdict(self)
         d["x"], d["y"] = round(self.x, 3), round(self.y, 3)
         d["age_s"] = round(time.time() - self.last_seen, 1)
-        del d["last_seen"], d["ray"]
+        del d["last_seen"], d["ray"], d["grasp"]
         return d
 
 
@@ -62,6 +66,7 @@ class Scene:
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
         self.merge_radius_m = merge_radius_m
+        self.full_scan_t = 0.0      # time.monotonic() of the last look at EVERYTHING on the table
 
     def observe(self, label: str, x: float, y: float, confidence: float,
                 width: float | None = None, ray: tuple | None = None) -> SceneObject:

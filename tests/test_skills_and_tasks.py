@@ -205,3 +205,41 @@ def test_jaw_opens_only_as_wide_as_the_object_needs():
         assert narrow < wide <= cfg.gripper.pregrasp_deg
         assert table[narrow] >= 0.015 + JAW_OPEN_MARGIN_M           # the moving finger clears it
         assert _opening_for(ctx, 0.2) == cfg.gripper.pregrasp_deg     # too wide: open fully
+
+
+def test_approach_replans_when_a_closer_look_moves_the_target_out_of_reach():
+    """Eval 2026-11-30: near the base a re-aim of 1-2 cm left the hover a few mm
+    out of reach at the planned pitch/roll and the pick failed; another
+    roll/hover reaches it."""
+    from jarvis_arm.arm.kinematics import Kinematics
+    from jarvis_arm.config import load_config
+    from jarvis_arm.skills.manipulation import Approach
+
+    cfg = load_config()
+    cfg.gripper.fingers = "finray"
+    ctx = SimpleNamespace(cfg=cfg, controller=SimpleNamespace(kin=Kinematics(cfg.joints, "finray")))
+    t = cfg.workspace.table_z_m
+    ap = Approach.plan(ctx, 0.146, -0.058, t + 0.02)
+    ap.retarget(0.126, -0.050)
+    assert not ap.reachable(ap.hover())
+    assert ap.adapt()
+    assert ap.reachable(ap.target) and ap.reachable(ap.hover())
+    assert ap.hover_z >= t + 0.07 - 1e-9                       # still within the planned limits
+    # nothing reaches a point 60 cm out: report it, and leave the approach as it was
+    ap.retarget(0.60, 0.0)
+    before = (ap.pitch, ap.roll, ap.hover_z, *ap.target)
+    assert not ap.adapt()
+    assert (ap.pitch, ap.roll, ap.hover_z, *ap.target) == before
+
+
+def test_place_tries_off_centre_only_on_wide_targets():
+    from jarvis_arm.skills.manipulation import PLACE_NUDGE_MAX_M, _place_nudges
+    from jarvis_arm.world.scene import SceneObject
+
+    assert list(_place_nudges(0.15, 0.0, None)) == [(0.0, 0.0)]              # table spot: exact
+    block = SceneObject("o1", "green block", 0.15, 0.0, 1.0, width=0.02)
+    assert list(_place_nudges(0.15, 0.0, block)) == [(0.0, 0.0)]              # too small to miss
+    bowl = SceneObject("o2", "blue bowl", 0.0, 0.15, 1.0, width=0.13)
+    nudges = list(_place_nudges(0.0, 0.15, bowl))
+    assert nudges[0] == (0.0, 0.0) and nudges[1][1] > 0                       # centre, then outward
+    assert all(abs(dx) < 1e-9 and abs(dy) <= PLACE_NUDGE_MAX_M + 1e-9 for dx, dy in nudges)
