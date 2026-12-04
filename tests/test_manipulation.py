@@ -229,3 +229,24 @@ def test_place_reports_an_object_that_rolled_away(rig):
     r = rig.call("place", {"object_id": ids["blue bowl"]})
     assert not r.ok and "ended up" in r.message, r.message
     assert rig.ctx.scene.get(ids["green block"]).status == "on_table"
+
+
+def test_carrying_clears_an_unseen_cup_on_the_way(finray_rig):
+    rig = finray_rig
+    """A cup the scan never saw stands between a far pick and the drop spot. Far
+    out the hover is only ~10 cm, so the carried block's bottom hung at ~7 cm and
+    knocked the 8 cm cup over, shoving it into the spot until the elbow overloaded
+    (Fin-Ray eval trial 7, 2026-12-03; same layout). Place now crosses high enough
+    to clear anything up to DEFAULT_NEIGHBOUR_H_M."""
+    _move(rig, "green block", 0.243, 0.036)
+    _move(rig, "blue bowl", 0.12, 0.20)            # out of the way
+    time.sleep(0.3)
+    ids = rig.ids()
+    assert rig.call("pick", {"object_id": ids["green block"]}).ok
+    _move(rig, "red cup", 0.20, -0.053)            # after the scan: the scene doesn't know it's here
+    time.sleep(0.3)
+    r = rig.call("place", {"location": "right"})
+    assert r.ok, r.message
+    cup = rig.truth("red cup")
+    assert math.hypot(cup[0] - 0.20, cup[1] + 0.053) < 0.01 and cup[2] > 0.03     # untouched, upright
+    assert not rig.ctl.halted

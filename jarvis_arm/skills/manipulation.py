@@ -74,6 +74,11 @@ PLACE_STEEP_PITCHES = (-90.0, -80.0, -70.0, -60.0)
 GUARD = {"gripper": 25.0}
 DEFAULT_NEIGHBOUR_R_M = 0.04   # assumed radius of a neighbour we have no width for
 DEFAULT_NEIGHBOUR_H_M = 0.10   # ...and height, if we haven't measured it
+# Carrying something across the table: its bottom (and the fingertips) this far
+# above the tallest known object, and never below DEFAULT_NEIGHBOUR_H_M (the scan
+# can miss things: an unseen 8 cm cup was knocked over and shoved into the drop
+# spot, Fin-Ray trial 7, 2026-12-03).
+CARRY_CLEAR_M = 0.02
 # Preference order. Square-ish objects are only gripped well face-on, so the
 # square-on rolls come first; diagonal ones only when nothing else is clear.
 # +-90 come before 0: most approaches are tilted toward the base, and at roll 0
@@ -751,6 +756,7 @@ def place(ctx: "SkillContext", held: SceneObject, x: float, y: float, target: Sc
             break
     if ap is None:
         return SkillResult(False, f"place failed: no reachable approach to {where}")
+    _carry_over(ctx, ap, avoid, max(hang, _fingers(ctx).tip_below_grasp))
     if err := ap.move(ap.hover()):
         return SkillResult(False, f"place failed: can't get above {where}: {err}")
     # Check the grip HERE, still in the air: lower down the ToF could see the target.
@@ -786,6 +792,30 @@ def place(ctx: "SkillContext", held: SceneObject, x: float, y: float, target: Sc
     time.sleep(0.4)
     ap.move(ap.hover())
     return _check_landed(ctx, held, x, y, target, where, surface, held_h, ap)
+
+
+def _carry_over(ctx: "SkillContext", ap: Approach, avoid: list[tuple[float, float, float, float]],
+                below: float) -> None:
+    """Cross to above `ap`'s hover high enough that whatever hangs `below` the
+    grasp point clears every object: straight up first, then across (any pitch,
+    same roll). The joint-space move between two hovers dips nothing much, but a
+    10-12 cm hover leaves a held block's bottom at 6-8 cm - lower than a cup.
+    Best effort: as high as the arm reaches if it can't get all the way."""
+    from ..arm.kinematics import fk
+    table = _table(ctx)
+    want = max([table + DEFAULT_NEIGHBOUR_H_M] + [top for *_, top in avoid]) + CARRY_CLEAR_M + below
+    q = ctx.controller.joint_positions()
+    z_now = float(fk([q[n] for n in ARM_JOINTS], "grasp", ctx.controller.kin.tools)[0][2])
+    if min(z_now, ap.hover_z) >= want - 0.005:
+        return
+    for z in np.arange(want, z_now + 0.005, -0.02):
+        if _rise(ctx, None, float(z) - z_now) is None:
+            break
+    hx, hy, _ = ap.hover()
+    for z in np.arange(want, ap.hover_z + 0.005, -0.02):
+        if ctx.controller.move_tool(hx, hy, float(z), pitch_deg=None, roll_deg=ap.roll, tool="grasp").ok:
+            log.info("carried over at %.0f mm (wanted %.0f)", 1000 * z, 1000 * want)
+            return
 
 
 def _check_landed(ctx: "SkillContext", held: SceneObject, x: float, y: float, target: SceneObject | None,

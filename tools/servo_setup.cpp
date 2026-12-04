@@ -1,155 +1,385 @@
-// THIS FILE IS FROM A PLATFORMIO SETUP FOR A DEVKIT ESP32
-#include <Arduino.h>
-#include <driver/uart.h>
+// servo_setup: set up and check the arm's Feetech STS3215 servos from a computer
+// (Mac, Linux or the Pi) through the Waveshare bus servo adapter's USB port.
+//
+// Build:  clang++ -std=c++17 -O2 -Wall tools/servo_setup.cpp -o servo_setup
+//         (g++ works too; nothing to link)
+//
+// Use:    ./servo_setup <port> scan                 who is on the bus?
+//         ./servo_setup <port> assign               give every joint its ID, one servo at a time
+//         ./servo_setup <port> setid <old> <new>    change one servo's ID
+//         ./servo_setup <port> read [ids...]        live position/load/voltage/temp (default 1-6)
+//
+// <port>: Mac /dev/cu.usbmodem... or /dev/cu.wchusbserial... (`ls /dev/cu.*` before and
+//         after plugging in the adapter);  Linux/Pi /dev/ttyACM0 or /dev/ttyUSB0.
+//
+// Only "setid"/"assign" write anything, and only the ID and the EEPROM lock: offsets
+// and limits are done in software by `python -m jarvis_arm.tools.joint_calib`.
+
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <IOKit/serial/ioss.h>   // IOSSIOSPEED: the only way to get 1 Mbaud on macOS
+#endif
 
 /**
- * PACKET_STRUCTURE:
- * 0xFF, 
- * 0xFF, 
- * Servo ID, 
- * Length, 
- * Instruction, 
- * Parameter1 (Register to look at), 
- * Parameter2 (Length of data to read), 
- * Checksum Byte 
+ * PACKET STRUCTURE (Feetech SCS/STS protocol, same idea as Dynamixel 1.0):
+ *   to the servo:   0xFF 0xFF  ID  LEN  INSTRUCTION  PARAM...  CHECKSUM
+ *   from the servo: 0xFF 0xFF  ID  LEN  ERROR        DATA...   CHECKSUM
+ *   LEN      = number of PARAM (or DATA) bytes + 2
+ *   CHECKSUM = ~(ID + LEN + INSTRUCTION/ERROR + every PARAM/DATA byte) & 0xFF
+ * READ  params: register address, number of bytes  -> reply has that many DATA bytes
+ * WRITE params: register address, the bytes to write -> reply has no DATA
  */
 
-/**
- * CHECKSUM_FORMULA:
- * CheckSUM = ~(ID + Length + Parameter1 + Parameter2) & 0xF]
- */
+// SERVO INSTRUCTIONS
+const uint8_t STS_HEADER    = 0xFF;
+const uint8_t STS_PING      = 0x01;
+const uint8_t STS_READ      = 0x02;
+const uint8_t STS_WRITE     = 0x03;
+const uint8_t STS_BROADCAST = 0xFE;   // every servo listens, none replies: never use it to set IDs
 
-// SERVO_INSTRUCTIONS:
-const uint8_t STS_HEADER      = 0xFF;
-const uint8_t STS_PING        = 0x01;
-const uint8_t STS_READ        = 0x02;
-const uint8_t STS_WRITE       = 0x03;
-const uint8_t STS_REGWRITE    = 0x04;
-const uint8_t STS_ACTION      = 0x05;
-const uint8_t STS_RESET       = 0x06;
-const uint8_t STS_SYNCWRITE   = 0x08;
-const uint8_t STS_SYNCREAD    = 0x82;
+// SERVO REGISTERS (STS3215 control table; same numbers as jarvis_arm/drivers/servo_bus.py)
+const uint8_t REG_ID       = 0x05;    // EEPROM
+const uint8_t REG_LOCK     = 0x37;    // 55: 0 = EEPROM writes are saved, 1 = locked (lost at power-off)
+const uint8_t REG_POSITION = 0x38;    // 56: 2B position, 2B speed, 2B load, 1B voltage, 1B temp
+const int     STATUS_BYTES = 8;
 
-// SERVO_REGISTERS:
-const uint8_t INSTR_POSITION  = 0x38;
-const uint8_t INSTR_SPEED     = 0x3A;
-const uint8_t INSTR_LOAD      = 0x3C;
-const uint8_t INSTR_VOLTAGE   = 0x3E;
-const uint8_t INSTR_TEMP      = 0x3F;
-const uint8_t INSTR_CURRENT   = 0x41;
+// The arm's joints and their IDs (must match jarvis_arm/config.yaml)
+struct Joint { uint8_t id; const char* name; };
+const Joint JOINTS[] = {
+  {1, "shoulder_pan"}, {2, "shoulder_lift"}, {3, "elbow_flex"},
+  {4, "wrist_flex"},   {5, "wrist_roll"},    {6, "gripper"},
+};
+const uint8_t FACTORY_ID = 1;         // every new STS3215 ships as ID 1 at 1 Mbaud
 
-// SERVO IDs
-const uint8_t ID1             = 0;
-const uint8_t ID2             = 1;
-const uint8_t ID3             = 2;
-const uint8_t ID4             = 3;
-const uint8_t ID5             = 4;
-const uint8_t ID6             = 5;
+const int REPLY_TIMEOUT_MS = 50;
+const int SCAN_TIMEOUT_MS  = 15;      // scan pings 253 IDs: keep it short
+const uint8_t MAX_ID       = 252;
 
-const uint8_t NUM_SERVOS      = 6;
+using Clock = std::chrono::steady_clock;
+using Bytes = std::vector<uint8_t>;
 
-// ESP CONFIGURATION
-const uint8_t UART_NUM            = 18; // TBD which uart pin to using
-const uint8_t CUTOFF_TIME_MILLIS  = 50;
-const uint8_t packetLengthRead    = 8;
-const uint8_t packetLengthPing    = 6;
-HardwareSerial servoSerial(1);
+// ------------------------------------------------------------------ serial port
 
-uint8_t txPacket[packetLengthRead] = {0};
-uint8_t rxPacket[packetLengthRead] = {0};
-
-uint8_t calculate_checksum(uint8_t packet[],int packetLength){
-  
-  unsigned int checkSum = 0;
-  
-  for (int i=2;i<packetLength;i++){
-    checkSum += packet[i];
+int open_port(const char* path) {
+  int fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK);
+  if (fd < 0) {
+    fprintf(stderr, "can't open %s: %s\n", path, strerror(errno));
+    return -1;
   }
-  
-  return (byte)(~checkSum);
-}
-
-void build_reading_packet(uint8_t* packet, uint8_t header1, uint8_t header2, uint8_t ID, uint8_t param1, uint8_t param2) {
-
-  packet[0] = header1;
-  packet[1] = header2;
-  packet[2] = ID;
-  packet[3] = 2;
-  packet[4] = STS_READ;
-  packet[5] = param1;
-  packet[6] = param2;
-  packet[7] = 0;
-  packet[7] = calculate_checksum( packet, packetLengthRead );
-}
-
-void ping_packet_builder(uint8_t* packet, uint8_t ID) {
-  packet[0] = 0xFF;
-  packet[1] = 0xFF;
-  packet[2] = ID;
-  packet[3] = 2;
-  packet[4] = 0x01;
-  packet[5] = 0;
-  packet[5] = calculate_checksum( packet[], packetLengthPing-3 );
-}
-
-void servo_position( uint8_t* packet, uint8_t servoID ) {
-  build_reading_packet( packet, STS_HEADER, STS_HEADER, servoID, INSTR_POSITION, 12 );
-}
-
-// packet_decode(&rx_packet, timeout) writes recieved packet to rx_packet, waiting timout ms for the bytes to show up before failing
-bool read_packet_decode(uint8_t *rx_packet, int timeout){ 
-  uint8_t buf[8];
-  int length = uart_read_bytes(UART_NUM, buf, 8, pdMS_TO_TICKS(timeout));
-
-  // Verify buffer
-  if (length != 8          ||
-      buf[0] != STS_HEADER || 
-      buf[1] != STS_HEADER ||
-      calculate_checksum(buf, packetLengthRead-1) != buf[7]
-      ) {
-    return false;
+  termios t{};
+  if (tcgetattr(fd, &t) != 0) {
+    fprintf(stderr, "%s is not a serial port: %s\n", path, strerror(errno));
+    close(fd);
+    return -1;
   }
+  cfmakeraw(&t);                                   // bytes in, bytes out: no line editing or echo
+  t.c_cflag = (t.c_cflag & ~(CSIZE | PARENB | CSTOPB | CRTSCTS)) | CS8 | CLOCAL | CREAD;   // 8N1, no flow control
+  t.c_iflag &= ~(IXON | IXOFF | IXANY);
+  t.c_cc[VMIN] = 0;
+  t.c_cc[VTIME] = 0;
+#ifdef __APPLE__
+  cfsetspeed(&t, B115200);                         // placeholder: tcsetattr needs a standard rate...
+  if (tcsetattr(fd, TCSANOW, &t) != 0) { perror("tcsetattr"); close(fd); return -1; }
+  speed_t speed = 1000000;                         // ...then the real one (after tcsetattr, which resets it)
+  if (ioctl(fd, IOSSIOSPEED, &speed) != 0) { perror("setting 1 Mbaud"); close(fd); return -1; }
+#else
+  cfsetispeed(&t, B1000000);
+  cfsetospeed(&t, B1000000);
+  if (tcsetattr(fd, TCSANOW, &t) != 0) { perror("tcsetattr (1 Mbaud)"); close(fd); return -1; }
+#endif
+  tcflush(fd, TCIOFLUSH);
+  return fd;
+}
 
-  for (int i = 0; i < packetLengthRead; ++i){
-    rx_packet[i] = buf[i];
+// Read exactly n bytes, or give up at the deadline. read() may return part of a
+// packet, so keep going until all of it is here.
+bool read_exact(int fd, uint8_t* buf, size_t n, Clock::time_point deadline) {
+  size_t got = 0;
+  while (got < n) {
+    auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+    if (left <= 0) return false;
+    pollfd p{fd, POLLIN, 0};
+    int r = poll(&p, 1, static_cast<int>(left));
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return false;
+    ssize_t k = read(fd, buf + got, n - got);
+    if (k < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+    if (k <= 0) return false;
+    got += static_cast<size_t>(k);
   }
-
   return true;
 }
 
-/**
- * Position of the servo from rx, might need to consider the id
- */
-uint16_t position_from_rx(uint8_t *rx_packet){
-  uint8_t lowBit = rx_packet[5];
-  uint8_t highBit = rx_packet[6];
-  return lowBit | (highBit << 8);
+// ------------------------------------------------------------------ packets
+
+uint8_t calculate_checksum(const uint8_t* packet, size_t length_without_checksum) {
+  unsigned int sum = 0;
+  for (size_t i = 2; i < length_without_checksum; ++i) sum += packet[i];   // skip the two 0xFF
+  return static_cast<uint8_t>(~sum);
 }
 
-void setup() {
-  // rate, format, rx, tx !!! since half duplex, rx and tx are shared
-  servoSerial.begin(1000000, SERIAL_8N1, 18, 18);
-
-  // for debugging purposes
-  Serial.begin(1000000);
+Bytes build_packet(uint8_t id, uint8_t instruction, const Bytes& params) {
+  Bytes p = {STS_HEADER, STS_HEADER, id, static_cast<uint8_t>(params.size() + 2), instruction};
+  p.insert(p.end(), params.begin(), params.end());
+  p.push_back(calculate_checksum(p.data(), p.size()));
+  return p;
 }
 
-// NEEDS TO BE WRITTEN!
-void loop() {
+struct Reply {
+  uint8_t id = 0;
+  uint8_t error = 0;     // status flags from the servo (0 = all fine)
+  Bytes data;
+  Bytes raw;
+};
 
-  uint8_t idArray[NUM_SERVOS] = {ID1, ID2, ID3, ID4, ID5, ID6};
-
-  for( int i = 0; i < NUM_SERVOS; ++i ) {
-
-    // read all 6 servos
-    servo_position(txPacket, idArray[i]);
-    servoSerial.write(txPacket, packetLengthRead);
-    servoSerial.flush();
-    
-    read_packet_decode( rxPacket, CUTOFF_TIME_MILLIS );
-    unsigned int pos = position_from_rx( rxPacket );
-
-    Serial.printf( "SERVO %d: %d\n", i, pos );
-    delay(100);
+// One status packet: find 0xFF 0xFF, then ID, LEN and LEN more bytes; check the sum.
+std::optional<Reply> receive(int fd, Clock::time_point deadline) {
+  uint8_t b = 0, prev = 0;
+  for (;;) {
+    if (!read_exact(fd, &b, 1, deadline)) return std::nullopt;
+    if (prev == STS_HEADER && b == STS_HEADER) break;
+    prev = b;
   }
+  uint8_t id = STS_HEADER;
+  while (id == STS_HEADER) {                       // a third 0xFF is still header (ID 255 doesn't exist)
+    if (!read_exact(fd, &id, 1, deadline)) return std::nullopt;
+  }
+  uint8_t len = 0;
+  if (!read_exact(fd, &len, 1, deadline) || len < 2) return std::nullopt;
+  Bytes rest(len);
+  if (!read_exact(fd, rest.data(), len, deadline)) return std::nullopt;
+
+  Reply r;
+  r.raw = {STS_HEADER, STS_HEADER, id, len};
+  r.raw.insert(r.raw.end(), rest.begin(), rest.end());
+  if (calculate_checksum(r.raw.data(), r.raw.size() - 1) != r.raw.back()) {
+    fprintf(stderr, "  (reply from ID %d failed its checksum: two servos with the same ID?)\n", id);
+    return std::nullopt;
+  }
+  r.id = id;
+  r.error = rest[0];
+  r.data.assign(rest.begin() + 1, rest.end() - 1);
+  return r;
+}
+
+// Send one instruction and wait for that servo's reply.
+std::optional<Reply> transact(int fd, uint8_t id, uint8_t instruction, const Bytes& params,
+                              int timeout_ms = REPLY_TIMEOUT_MS) {
+  Bytes tx = build_packet(id, instruction, params);
+  tcflush(fd, TCIFLUSH);                           // drop stale bytes so they can't pass for the reply
+  if (write(fd, tx.data(), tx.size()) != static_cast<ssize_t>(tx.size())) {
+    perror("write");
+    return std::nullopt;
+  }
+  tcdrain(fd);
+  if (id == STS_BROADCAST) return std::nullopt;
+
+  auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+  for (;;) {
+    auto r = receive(fd, deadline);
+    if (!r) return std::nullopt;
+    if (r->raw == tx) continue;                    // our own packet echoed back (shared TX/RX wire): skip it
+    if (r->id != id) continue;                     // somebody else's reply
+    if (r->error) fprintf(stderr, "  (servo %d reports error flags 0x%02X)\n", id, r->error);
+    return r;
+  }
+}
+
+bool ping(int fd, uint8_t id, int timeout_ms = REPLY_TIMEOUT_MS) {
+  return transact(fd, id, STS_PING, {}, timeout_ms).has_value();
+}
+
+std::optional<Bytes> read_registers(int fd, uint8_t id, uint8_t address, uint8_t count) {
+  auto r = transact(fd, id, STS_READ, {address, count});
+  if (!r || r->data.size() != count) return std::nullopt;
+  return r->data;
+}
+
+bool write_registers(int fd, uint8_t id, uint8_t address, const Bytes& values) {
+  Bytes params = {address};
+  params.insert(params.end(), values.begin(), values.end());
+  auto r = transact(fd, id, STS_WRITE, params);
+  return r && r->error == 0;
+}
+
+// ------------------------------------------------------------------ status
+
+int sign_magnitude(unsigned raw, int sign_bit) {            // Feetech's encoding for speed and load
+  int mag = static_cast<int>(raw & ((1u << sign_bit) - 1));
+  return (raw & (1u << sign_bit)) ? -mag : mag;
+}
+
+struct Status { int position; int speed; double load_pct; double volts; int temp_c; };
+
+std::optional<Status> read_status(int fd, uint8_t id) {
+  auto d = read_registers(fd, id, REG_POSITION, STATUS_BYTES);
+  if (!d) return std::nullopt;
+  const Bytes& b = *d;                                       // all little-endian: low byte first
+  Status s;
+  s.position = sign_magnitude(b[0] | (b[1] << 8), 15);       // 0..4095 = one turn, 2048 = middle
+  s.speed = sign_magnitude(b[2] | (b[3] << 8), 15);          // ticks/s
+  s.load_pct = sign_magnitude(b[4] | (b[5] << 8), 10) / 10.0;
+  s.volts = b[6] / 10.0;
+  s.temp_c = b[7];
+  return s;
+}
+
+// ------------------------------------------------------------------ commands
+
+std::vector<uint8_t> scan(int fd, bool quiet = false) {
+  std::vector<uint8_t> found;
+  for (int id = 0; id <= MAX_ID; ++id) {
+    if (ping(fd, static_cast<uint8_t>(id), SCAN_TIMEOUT_MS)) found.push_back(static_cast<uint8_t>(id));
+  }
+  if (!quiet) {
+    if (found.empty()) printf("No servos answered. Check the servo power supply (the USB cable doesn't\n"
+                              "power them), the cable to the adapter, and the port name.\n");
+    for (uint8_t id : found) {
+      auto s = read_status(fd, id);
+      if (s) printf("ID %3d   position %4d   %.1f V   %d C\n", id, s->position, s->volts, s->temp_c);
+      else   printf("ID %3d   (answers ping, status read failed)\n", id);
+    }
+  }
+  return found;
+}
+
+// Change one servo's ID: unlock the EEPROM, write the ID, lock it again (at the new
+// ID), then check that the new ID answers and the old one doesn't.
+bool set_id(int fd, uint8_t old_id, uint8_t new_id) {
+  if (old_id == new_id) { printf("ID %d already\n", old_id); return true; }
+  if (!ping(fd, old_id)) { fprintf(stderr, "nothing answers at ID %d\n", old_id); return false; }
+  if (ping(fd, new_id)) {
+    fprintf(stderr, "ID %d is already taken by another servo on the bus; disconnect it first\n", new_id);
+    return false;
+  }
+  if (!write_registers(fd, old_id, REG_LOCK, {0})) { fprintf(stderr, "unlocking the EEPROM failed\n"); return false; }
+  // The servo switches ID as it takes this write; whether the reply comes back under the
+  // old or new ID differs between firmware versions, so don't trust it: check below.
+  transact(fd, old_id, STS_WRITE, {REG_ID, new_id});
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));      // EEPROM write time
+  if (!write_registers(fd, new_id, REG_LOCK, {1})) {
+    fprintf(stderr, "ID write didn't take: nothing answers at the new ID %d\n", new_id);
+    return false;
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  if (!ping(fd, new_id) || ping(fd, old_id)) {
+    fprintf(stderr, "verification failed: run `scan` to see what's on the bus\n");
+    return false;
+  }
+  printf("ID %d -> %d done. Power-cycle the servo and `scan` to be sure it stuck.\n", old_id, new_id);
+  return true;
+}
+
+void wait_for_enter() {
+  int c;
+  while ((c = getchar()) != '\n' && c != EOF) {}
+}
+
+// Walk through the joints: connect one servo at a time, give it its ID.
+int assign(int fd) {
+  printf("Setting servo IDs. New servos are all ID %d, so ONLY ONE servo may be connected at a\n"
+         "time (two with the same ID answer together and garble each other).\n\n", FACTORY_ID);
+  for (const Joint& j : JOINTS) {
+    for (;;) {
+      printf("Connect ONLY the %s servo (ID %d) to the adapter, power on, press Enter (Ctrl-C to quit)... ",
+             j.name, j.id);
+      fflush(stdout);
+      wait_for_enter();
+      auto found = scan(fd, true);
+      if (found.size() == 1) {
+        if (found[0] == j.id || set_id(fd, found[0], j.id)) {
+          printf("  %s is ID %d. Label it now (tape: \"%d %s\").\n\n", j.name, j.id, j.id, j.name);
+          break;
+        }
+      } else if (found.empty()) {
+        printf("  no servo answered: check the power supply and the cable, then try again\n");
+      } else {
+        printf("  %zu servos answered (IDs", found.size());
+        for (uint8_t id : found) printf(" %d", id);
+        printf("): unplug all but the %s servo\n", j.name);
+      }
+    }
+  }
+  printf("All done. Chain them all together and run `scan`: you should see IDs 1-6.\n");
+  return 0;
+}
+
+int read_loop(int fd, std::vector<uint8_t> ids) {
+  if (ids.empty()) for (const Joint& j : JOINTS) ids.push_back(j.id);
+  printf("Reading every 0.2 s, Ctrl-C to stop. Torque isn't touched: move the joints by hand.\n");
+  for (;;) {
+    for (uint8_t id : ids) {
+      auto s = read_status(fd, id);
+      if (s) printf("[%d] %4d  %+5.1f%%  %4.1fV %2dC   ", id, s->position, s->load_pct, s->volts, s->temp_c);
+      else   printf("[%d]   --                       ", id);
+    }
+    printf("\n");
+    fflush(stdout);                                          // show it now, even when piped to a file
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  }
+}
+
+bool parse_id(const char* s, uint8_t& out) {
+  char* end = nullptr;
+  long v = strtol(s, &end, 10);
+  if (!*s || *end || v < 0 || v > MAX_ID) {
+    fprintf(stderr, "bad servo ID '%s' (0-%d)\n", s, MAX_ID);
+    return false;
+  }
+  out = static_cast<uint8_t>(v);
+  return true;
+}
+
+int usage() {
+  fprintf(stderr,
+          "usage: servo_setup <port> scan\n"
+          "       servo_setup <port> assign\n"
+          "       servo_setup <port> setid <old> <new>\n"
+          "       servo_setup <port> read [ids...]\n");
+  return 2;
+}
+
+int main(int argc, char** argv) {
+  if (argc < 3) return usage();
+  std::string cmd = argv[2];
+  int fd = open_port(argv[1]);
+  if (fd < 0) return 1;
+
+  int rc = 0;
+  if (cmd == "scan") {
+    rc = scan(fd).empty() ? 1 : 0;
+  } else if (cmd == "assign") {
+    rc = assign(fd);
+  } else if (cmd == "setid") {
+    uint8_t old_id, new_id;
+    if (argc != 5 || !parse_id(argv[3], old_id) || !parse_id(argv[4], new_id)) rc = usage();
+    else rc = set_id(fd, old_id, new_id) ? 0 : 1;
+  } else if (cmd == "read") {
+    std::vector<uint8_t> ids;
+    for (int i = 3; i < argc; ++i) {
+      uint8_t id;
+      if (!parse_id(argv[i], id)) { close(fd); return 2; }
+      ids.push_back(id);
+    }
+    rc = read_loop(fd, ids);
+  } else {
+    rc = usage();
+  }
+  close(fd);
+  return rc;
 }
