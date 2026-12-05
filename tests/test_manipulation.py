@@ -241,8 +241,11 @@ def test_carrying_clears_an_unseen_cup_on_the_way(finray_rig):
     _move(rig, "green block", 0.243, 0.036)
     _move(rig, "blue bowl", 0.12, 0.20)            # out of the way
     time.sleep(0.3)
-    ids = rig.ids()
-    assert rig.call("pick", {"object_id": ids["green block"]}).ok
+    for _ in range(3):              # this far out the pick itself sometimes bumps the block: not under test
+        ids = rig.ids()
+        if (picked := rig.call("pick", {"object_id": ids["green block"]})).ok:
+            break
+    assert picked.ok, picked.message
     _move(rig, "red cup", 0.20, -0.053)            # after the scan: the scene doesn't know it's here
     time.sleep(0.3)
     r = rig.call("place", {"location": "right"})
