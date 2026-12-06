@@ -71,10 +71,15 @@ class FeetechServoBus:
         self._scs = scs
         self._port = scs.PortHandler(self.port_name)
         self._pkt = scs.PacketHandler(0)  # STS = protocol end 0
-        if not self._port.openPort():
-            raise ServoBusError(f"cannot open {self.port_name}")
-        if not self._port.setBaudRate(self.baudrate):
-            raise ServoBusError(f"cannot set baudrate {self.baudrate}")
+        try:  # the SDK raises pyserial's SerialException for a missing/busy port instead of returning False
+            if not self._port.openPort():
+                raise ServoBusError(f"cannot open {self.port_name}")
+            if not self._port.setBaudRate(self.baudrate):
+                raise ServoBusError(f"cannot set baudrate {self.baudrate}")
+        except ServoBusError:
+            raise
+        except Exception as e:
+            raise ServoBusError(f"cannot open {self.port_name}: {e}") from e
 
     def close(self) -> None:
         if self._port is not None:

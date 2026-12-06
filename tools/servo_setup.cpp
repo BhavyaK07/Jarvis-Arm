@@ -8,14 +8,20 @@
 //         ./servo_setup <port> assign               give every joint its ID, one servo at a time
 //         ./servo_setup <port> setid <old> <new>    change one servo's ID
 //         ./servo_setup <port> read [ids...]        live position/load/voltage/temp (default 1-6)
+//         ./servo_setup <port> wiggle [ids...]      move each servo a little each way and back (default 1-6)
+//         ./servo_setup <port> center [ids...]      move to 2048, the middle (ONLY before fitting horns/arm)
+//         ./servo_setup <port> relax [ids...]       torque off: the joints go limp
 //
 // <port>: Mac /dev/cu.usbmodem... or /dev/cu.wchusbserial... (`ls /dev/cu.*` before and
 //         after plugging in the adapter);  Linux/Pi /dev/ttyACM0 or /dev/ttyUSB0.
 //
-// Only "setid"/"assign" write anything, and only the ID and the EEPROM lock: offsets
-// and limits are done in software by `python -m jarvis_arm.tools.joint_calib`.
+// "setid"/"assign" write only the ID and the EEPROM lock. "wiggle"/"center"/"relax" write
+// only RAM registers (torque, acceleration, goal), which reset at power-off. Offsets and
+// limits are done in software by `python -m jarvis_arm.tools.joint_calib`.
 
 #include <cerrno>
+#include <csignal>
+#include <signal.h>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -54,6 +60,9 @@ const uint8_t STS_BROADCAST = 0xFE;   // every servo listens, none replies: neve
 
 // SERVO REGISTERS (STS3215 control table; same numbers as jarvis_arm/drivers/servo_bus.py)
 const uint8_t REG_ID       = 0x05;    // EEPROM
+const uint8_t REG_TORQUE   = 0x28;    // 40: 0 = limp, 1 = holds position. NEVER write 128 (re-zeros the servo)
+const uint8_t REG_ACCEL    = 0x29;    // 41: acceleration, x100 ticks/s^2
+const uint8_t REG_GOAL     = 0x2A;    // 42: 2B goal position, 2B time (unused, 0), 2B speed (ticks/s)
 const uint8_t REG_LOCK     = 0x37;    // 55: 0 = EEPROM writes are saved, 1 = locked (lost at power-off)
 const uint8_t REG_POSITION = 0x38;    // 56: 2B position, 2B speed, 2B load, 1B voltage, 1B temp
 const int     STATUS_BYTES = 8;
@@ -334,6 +343,133 @@ int read_loop(int fd, std::vector<uint8_t> ids) {
   }
 }
 
+// ------------------------------------------------------------------ motion
+
+const int MOVE_SPEED   = 400;     // ticks/s, about 35 deg/s: slow on purpose
+const int MOVE_ACCEL   = 20;      // x100 ticks/s^2
+const int WIGGLE_TICKS = 150;     // about 13 deg each way
+const double LOAD_LIMIT_PCT = 50; // an unloaded servo reads ~0-15 %; more means it is pushing on something
+const int CENTER = 2048;
+
+volatile std::sig_atomic_t g_stop = 0;              // set by Ctrl-C so we can go limp before exiting
+void on_sigint(int) { g_stop = 1; }
+
+bool set_torque(int fd, uint8_t id, bool on) {
+  return write_registers(fd, id, REG_TORQUE, {static_cast<uint8_t>(on ? 1 : 0)});
+}
+
+bool write_goal(int fd, uint8_t id, int position) {
+  if (position < 0) position = 0;
+  if (position > 4095) position = 4095;
+  Bytes b = {static_cast<uint8_t>(position & 0xFF), static_cast<uint8_t>(position >> 8),
+             0, 0,
+             static_cast<uint8_t>(MOVE_SPEED & 0xFF), static_cast<uint8_t>(MOVE_SPEED >> 8)};
+  return write_registers(fd, id, REG_GOAL, b);
+}
+
+// Go to `goal` and wait until there, printing progress. Stops (false) on Ctrl-C, a lost
+// servo, a timeout, or too much load (it's pushing against something: a hard stop, the table).
+bool move_to(int fd, uint8_t id, int goal) {
+  if (!write_goal(fd, id, goal)) { printf("  [%d] goal write failed\n", id); return false; }
+  auto deadline = Clock::now() + std::chrono::seconds(4);
+  int over = 0;
+  while (!g_stop) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    auto s = read_status(fd, id);
+    if (!s) { printf("  [%d] stopped answering\n", id); return false; }
+    over = (s->load_pct > LOAD_LIMIT_PCT || s->load_pct < -LOAD_LIMIT_PCT) ? over + 1 : 0;
+    if (over >= 3) {
+      printf("  [%d] load %.0f%% at position %d: something is in the way, stopping\n", id, s->load_pct, s->position);
+      return false;
+    }
+    if (std::abs(s->position - goal) <= 8 && s->speed == 0) {
+      printf("  [%d] at %4d (goal %4d)  load %+5.1f%%  %.1f V  %d C\n",
+             id, s->position, goal, s->load_pct, s->volts, s->temp_c);
+      return true;
+    }
+    if (Clock::now() > deadline) {
+      printf("  [%d] didn't reach %d (stuck at %d)\n", id, goal, s->position);
+      return false;
+    }
+  }
+  return false;
+}
+
+// Torque on without a jump: first make the goal where the servo already is.
+std::optional<int> hold_here(int fd, uint8_t id) {
+  auto s = read_status(fd, id);
+  if (!s) { printf("[%d] not answering, skipped\n", id); return std::nullopt; }
+  if (!write_registers(fd, id, REG_ACCEL, {MOVE_ACCEL}) || !write_goal(fd, id, s->position) ||
+      !set_torque(fd, id, true)) {
+    printf("[%d] couldn't turn torque on\n", id);
+    set_torque(fd, id, false);
+    return std::nullopt;
+  }
+  return s->position;
+}
+
+std::vector<uint8_t> default_ids(std::vector<uint8_t> ids) {
+  if (ids.empty()) for (const Joint& j : JOINTS) ids.push_back(j.id);
+  return ids;
+}
+
+const char* joint_name(uint8_t id) {
+  for (const Joint& j : JOINTS) if (j.id == id) return j.name;
+  return "?";
+}
+
+// One servo at a time: +WIGGLE, -WIGGLE, back to the start, limp again.
+int wiggle(int fd, std::vector<uint8_t> ids) {
+  printf("Each servo moves about %d deg each way from where it is now, then goes limp.\n"
+         "If it's in the arm, hold the arm up: it drops when the torque goes off. Ctrl-C = stop + limp.\n\n",
+         WIGGLE_TICKS * 360 / 4096);
+  int failed = 0;
+  for (uint8_t id : default_ids(ids)) {
+    if (g_stop) break;
+    printf("[%d] %s\n", id, joint_name(id));
+    auto start = hold_here(fd, id);
+    if (!start) { ++failed; continue; }
+    // stay inside 0..4095: near an end, go the other way twice instead of wrapping
+    int up = *start + WIGGLE_TICKS <= 4095 ? *start + WIGGLE_TICKS : *start - 2 * WIGGLE_TICKS;
+    int down = *start - WIGGLE_TICKS >= 0 ? *start - WIGGLE_TICKS : *start + 2 * WIGGLE_TICKS;
+    bool ok = move_to(fd, id, up) && move_to(fd, id, down) && move_to(fd, id, *start);
+    set_torque(fd, id, false);
+    if (!ok && !g_stop) ++failed;
+  }
+  if (g_stop) return 1;
+  printf(failed ? "\n%d servo(s) had a problem (see above).\n" : "\nAll servos moved fine.\n", failed);
+  return failed ? 1 : 0;
+}
+
+// For fitting horns BEFORE assembly: put every servo at the middle of its turn and hold it there.
+int center(int fd, std::vector<uint8_t> ids) {
+  printf("Moves each servo to %d (the middle) and HOLDS it there so you can fit the horn.\n"
+         "Only do this with loose servos: in an assembled arm it can drive joints into each other.\n"
+         "Press Enter to go, Ctrl-C to cancel... ", CENTER);
+  fflush(stdout);
+  wait_for_enter();
+  int failed = 0;
+  for (uint8_t id : default_ids(ids)) {
+    if (g_stop) break;
+    printf("[%d] %s\n", id, joint_name(id));
+    if (!hold_here(fd, id) || !move_to(fd, id, CENTER)) { set_torque(fd, id, false); ++failed; }
+  }
+  if (g_stop) return 1;
+  printf("\nHolding (torque on). Fit the horns, then press Enter to go limp... ");
+  fflush(stdout);
+  wait_for_enter();
+  return failed ? 1 : 0;
+}
+
+int relax(int fd, std::vector<uint8_t> ids) {
+  int failed = 0;
+  for (uint8_t id : default_ids(ids)) {
+    if (set_torque(fd, id, false)) printf("[%d] limp\n", id);
+    else { printf("[%d] not answering\n", id); ++failed; }
+  }
+  return failed ? 1 : 0;
+}
+
 bool parse_id(const char* s, uint8_t& out) {
   char* end = nullptr;
   long v = strtol(s, &end, 10);
@@ -350,7 +486,10 @@ int usage() {
           "usage: servo_setup <port> scan\n"
           "       servo_setup <port> assign\n"
           "       servo_setup <port> setid <old> <new>\n"
-          "       servo_setup <port> read [ids...]\n");
+          "       servo_setup <port> read [ids...]\n"
+          "       servo_setup <port> wiggle [ids...]\n"
+          "       servo_setup <port> center [ids...]\n"
+          "       servo_setup <port> relax [ids...]\n");
   return 2;
 }
 
@@ -369,14 +508,28 @@ int main(int argc, char** argv) {
     uint8_t old_id, new_id;
     if (argc != 5 || !parse_id(argv[3], old_id) || !parse_id(argv[4], new_id)) rc = usage();
     else rc = set_id(fd, old_id, new_id) ? 0 : 1;
-  } else if (cmd == "read") {
+  } else if (cmd == "read" || cmd == "wiggle" || cmd == "center" || cmd == "relax") {
     std::vector<uint8_t> ids;
     for (int i = 3; i < argc; ++i) {
       uint8_t id;
       if (!parse_id(argv[i], id)) { close(fd); return 2; }
       ids.push_back(id);
     }
-    rc = read_loop(fd, ids);
+    if (cmd == "read") rc = read_loop(fd, ids);
+    else {
+      // Ctrl-C sets g_stop instead of killing us mid-move, so we still go limp at the end.
+      // No SA_RESTART: a waiting getchar() returns at once instead of blocking on.
+      struct sigaction sa {};
+      sa.sa_handler = on_sigint;
+      sigaction(SIGINT, &sa, nullptr);
+    }
+    if (cmd == "wiggle") rc = wiggle(fd, ids);
+    else if (cmd == "center") rc = center(fd, ids);
+    else if (cmd == "relax") rc = relax(fd, ids);
+    if (cmd == "wiggle" || cmd == "center") {
+      if (g_stop) printf("\nStopped.\n");
+      relax(fd, ids);                               // never leave a servo holding after we exit
+    }
   } else {
     rc = usage();
   }
