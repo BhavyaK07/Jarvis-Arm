@@ -23,7 +23,12 @@ BOWL_R = next(o.size[0] for o in EVAL_OBJECTS if o.label == TARGET)
 BOWL_TOP = 2 * HALF_H[TARGET]
 
 # (kind, weight). place_in = the main "put X in the bowl" skill chain.
-KINDS = (("place_in", 0.40), ("place_at", 0.20), ("give", 0.25), ("pick", 0.15))
+# Weight 0 = only when asked for (--kinds stack): keeps the default 50-trial mix,
+# and so every earlier run's seeds, unchanged.
+KINDS = (("place_in", 0.40), ("place_at", 0.20), ("give", 0.25), ("pick", 0.15), ("stack", 0.0))
+# stack: a block onto something with a flat top it can sit on
+STACK_OBJS = ("green block", "yellow block")
+STACK_ONTO = ("red cup", "purple can", "green block")
 LOCATIONS = ("center", "left", "right")
 
 IN_BOWL_MARGIN_M = 0.01      # centre must be this far inside the bowl's rim
@@ -40,21 +45,31 @@ class Task:
     instruction: str
     location: str | None = None
     distractors: list[str] = field(default_factory=list)
+    onto: str | None = None             # stack: the object to put it on
 
     @property
     def labels(self) -> list[str]:
-        extra = [TARGET] if self.kind == "place_in" else []
+        extra = [TARGET] if self.kind == "place_in" else [self.onto] if self.onto else []
         return [self.obj, *extra, *self.distractors]
 
     def to_dict(self) -> dict:
-        return {"kind": self.kind, "obj": self.obj, "location": self.location,
+        return {"kind": self.kind, "obj": self.obj, "location": self.location, "onto": self.onto,
                 "instruction": self.instruction, "distractors": self.distractors}
 
 
 def sample_task(seed: int, kinds: tuple[str, ...] | None = None) -> Task:
     rng = random.Random(f"task-{seed}")
-    options = [(k, w) for k, w in KINDS if kinds is None or k in kinds]
+    if kinds is None:
+        options = [(k, w) for k, w in KINDS if w > 0]
+    else:
+        options = [(k, w or 0.2) for k, w in KINDS if k in kinds]
     kind = rng.choices([k for k, _ in options], [w for _, w in options])[0]
+    if kind == "stack":
+        obj = rng.choice(STACK_OBJS)
+        onto = rng.choice([o for o in STACK_ONTO if o != obj])
+        pool = [p for p in PICKABLE + [TARGET] if p not in (obj, onto)]
+        return Task(kind, obj, f"put the {obj} on the {onto}", None,
+                    rng.sample(pool, rng.choice((0, 1))), onto=onto)
     obj = rng.choice(PICKABLE)
     loc = rng.choice(LOCATIONS) if kind == "place_at" else None
     instruction = {"place_in": f"put the {obj} in the {TARGET}",
@@ -101,6 +116,20 @@ def judge(task: Task, cfg: Config, before: dict, after: dict, grasp_pos, gripper
         if p[2] - hh < table + BOWL_TOP - 0.01:
             return Truth(False, "under or beside the bowl, not in it", disturbed)
         return Truth(True, "in the bowl", disturbed)
+
+    if task.kind == "stack":
+        t = after[task.onto]
+        tp, c = np.asarray(t["pos"]), next(o for o in EVAL_OBJECTS if o.label == task.onto)
+        top_r = c.size[0] if c.shape == "cylinder" else min(c.size[0], c.size[1])
+        d = math.dist(p[:2], tp[:2])
+        if abs(p[2] - hh - (tp[2] + HALF_H[task.onto])) > 0.01:
+            return Truth(False, f"not resting on the {task.onto} ({d * 100:.1f} cm off its centre, "
+                                f"bottom at {(p[2] - hh - table) * 100:.1f} cm)", disturbed)
+        if d > top_r:
+            return Truth(False, f"on the {task.onto} but hanging over its edge ({d * 100:.1f} cm)", disturbed)
+        if SHAPE[task.onto] == "cylinder" and not _upright(t["R"]):
+            return Truth(False, f"the {task.onto} fell over", disturbed)
+        return Truth(True, f"on the {task.onto}", disturbed)
 
     if task.kind == "place_at":
         loc = cfg.locations[task.location]

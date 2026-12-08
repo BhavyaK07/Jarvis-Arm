@@ -253,3 +253,45 @@ def test_carrying_clears_an_unseen_cup_on_the_way(finray_rig):
     cup = rig.truth("red cup")
     assert math.hypot(cup[0] - 0.20, cup[1] + 0.053) < 0.01 and cup[2] > 0.03     # untouched, upright
     assert not rig.ctl.halted
+
+
+def test_block_onto_the_tall_cup_far_out(finray_rig):
+    """The user's case (2026-12-07): "put the green cube on the red cup" was refused
+    as out of reach. The scan puts a tall object's middle where its line of sight
+    meets the TABLE: the 8 cm cup at 29 cm read as ~34 cm. Placing also aimed the
+    gripper's grasp point, not the block (it sits 1-2 cm off it, by the fixed
+    finger), so the block landed on the rim and fell - and was reported "placed".
+    A block on a 5 cm top still misses sometimes (~60% in the stack eval), so: it
+    must never be refused, never claim a block that isn't on the cup, and get
+    there within a few honest tries. Layout = stack eval trial 14."""
+    rig = finray_rig
+    _move(rig, "blue bowl", 0.167, 0.068)
+    placed = None
+    for _attempt in range(6):
+        _move(rig, "red cup", 0.279, -0.078)
+        _move(rig, "green block", 0.128, -0.082)
+        with rig.world.lock:                       # upright again if a miss knocked the cup over
+            adr = rig.world.model.jnt_qposadr[rig.world.model.body_jntadr[rig.body("red cup")]]
+            rig.world.data.qpos[adr + 2:adr + 7] = [0.04, 1, 0, 0, 0]
+        rig.call("home")
+        time.sleep(0.5)
+        rig.ctx.scene = type(rig.ctx.scene)()      # fresh scene: a new attempt starts from a scan
+        ids = rig.ids()
+        if not (picked := rig.call("pick", {"object_id": ids["green block"]})).ok:
+            continue                               # the pick is not under test
+        assert rig.ctx.scene.get(ids["green block"]).grasp["offset"][0] < -0.005    # it sits off the grasp point
+        r = rig.call("place", {"object_id": ids["red cup"]})
+        assert "refused" not in r.message and "no reachable" not in r.message, r.message
+        assert rig.ctx.scene.get(ids["red cup"]).est_height == pytest.approx(0.08, abs=0.01)
+        time.sleep(0.5)
+        block, cup = rig.truth("green block"), rig.truth("red cup")
+        on_cup = math.hypot(block[0] - cup[0], block[1] - cup[1]) < 0.025 and block[2] > 0.08
+        assert on_cup or not r.ok, f"claimed {r.message!r} but the block is at {block}"     # never a false "done"
+        if r.ok:
+            placed = r
+            break
+    assert placed is not None, "no successful stack in 6 tries"
+    rig.call("home")
+    time.sleep(0.5)
+    assert rig.truth("green block")[2] > 0.08                                  # going home didn't sweep it off
+    assert not rig.ctl.halted

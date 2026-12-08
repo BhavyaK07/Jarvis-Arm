@@ -63,6 +63,12 @@ PLACE_LAND_TOL_M = 0.04    # a placed object's centre this close to the release 
 PLACE_LAND_FRAC = 0.35     # ...or within this fraction of a wide target's (over-estimated) width
 PLACE_LOOK_M = 0.25        # after letting go, look this far around for where it went
 PLACE_RELOOK_UP_M = (0.04, 0.08)   # ...and if hidden by the jaw, again from this much higher up the line
+HELD_TOP_MAX_M = 0.03      # a held object's top further down the axis than this = the ToF missed it
+WIDE_TARGET_M = 0.08       # a target this wide (the bowl) can hold an object that slid off the release spot
+RELEASE_LIFT_M = 0.04      # after letting go ON something, first lift straight up this far
+STACK_CLEAR_M = 0.03       # after placing ON something, fingertips this far above the new top before leaving
+PLACE_TOF_NEAR_M = 0.015   # after placing ON something: if the ToF beam lands this close to where we let go,
+PLACE_TOF_ON_FRAC = 0.5    # ...the top it sees must be at least this fraction of the object's height above the target
 # Pitches a re-planned or off-centre place may use. A held object lowered along a
 # shallow line (pitch -50, wrist rolled 135) was flung out of the bowl on release
 # (eval trial 40, 2026-12-02); before, that place just failed with "no approach".
@@ -232,7 +238,7 @@ class Approach:
     def plan(cls, ctx: "SkillContext", x: float, y: float, z: float,
              hover_z: float = HOVER_Z_M, min_hover_z: float | None = None,
              avoid: list[tuple[float, float, float, float]] = (),
-             pitches: tuple[float, ...] | None = None) -> "Approach | None":
+             pitches: tuple[float, ...] | None = None, vertical: bool = False) -> "Approach | None":
         """Steepest pitch for which the target AND a hover point on its line are
         reachable, at the most preferred wrist roll (see ROLL_CANDIDATES and
         `avoid`). Prefers a high hover (wide camera view); objects close to the
@@ -242,6 +248,7 @@ class Approach:
         ap = cls(ctx, x, y, z, ctx.controller.kin.PITCH_LADDER[0])
         ap.limits = (hover_z, min_hover_z, list(avoid))
         ap.pitches = pitches
+        ap.vertical = vertical
         for p, roll, h in ap._options():
             ap._set(ap.target, p, roll, h)
             if ap.reachable(ap.hover()):
@@ -251,6 +258,10 @@ class Approach:
     # (hover_z, min_hover_z, avoid) the approach was planned with: re-planning keeps them
     limits: tuple[float, float | None, list] = (HOVER_Z_M, None, [])
     pitches: tuple[float, ...] | None = None     # allowed pitches (None: the whole PITCH_LADDER)
+    # Hover straight ABOVE the target and move vertically, instead of along the
+    # tilted line. Placing only: near the base the line's hover lies further in and
+    # higher, out of reach, while the point above isn't (cup at 17 cm: 2026-12-07).
+    vertical: bool = False
 
     def _options(self):
         """(pitch, roll, hover_z) candidates for the current target, best first:
@@ -381,10 +392,14 @@ class Approach:
         return fk_frames(sol.q_deg)["wrist_roll"][:3, 0].copy()
 
     def back(self, dist: float) -> np.ndarray:
+        if self.vertical:
+            return self.target + np.array([0.0, 0.0, dist])
         return self.target - self.a * dist
 
     def at_height(self, z: float) -> np.ndarray:
         """The point on the line at height z (above the target)."""
+        if self.vertical:
+            return np.array([self.target[0], self.target[1], z])
         return self.back((z - self.target[2]) / -self.a[2])
 
     def move(self, point: np.ndarray, slow: bool = False) -> str | None:
@@ -412,7 +427,7 @@ def _fresh_frame(ctx: "SkillContext"):
 
 def _relocate(ctx: "SkillContext", obj: SceneObject, x: float, y: float, z_plane: float,
               measure: list | None = None, measure_z: float | None = None,
-              search_m: float | None = None) -> tuple[float, float] | None:
+              search_m: float | None = None, rays: list | None = None) -> tuple[float, float] | None:
     """Look again from the current pose; return the detection of `obj` nearest
     the current estimate, projected onto the plane at height z_plane (None if
     nothing within `search_m`, default MAX_REFINE_SHIFT_M: further away is
@@ -446,15 +461,20 @@ def _relocate(ctx: "SkillContext", obj: SceneObject, x: float, y: float, z_plane
         if all(c):
             sides = [math.dist(c[0], c[1]), math.dist(c[0], c[2])]
             measure.append(min(sides))
+    if rays is not None and best_det is not None:
+        rays.append(pixel_ray(ctx.pixel_to_table, *best_det.point_px, _table(ctx)))
     return best
 
 
 def _look_around(ctx: "SkillContext", obj: SceneObject, x: float, y: float,
-                 z_plane: float) -> tuple[tuple[float, float] | None, tuple | None]:
+                 z_plane: float, skip_label: str | None = None,
+                 widths: list | None = None) -> tuple[tuple[float, float] | None, tuple | None]:
     """Close-up look at EVERYTHING near the target: re-locate the target, and add
     its neighbours (with sizes) to the scene so the jaw can be steered clear of
     them, even if nobody scanned the table first. Returns the target's (x, y) on
-    the plane at z_plane and its viewing ray (for triangulation), or (None, None)."""
+    the plane at z_plane and its viewing ray (for triangulation), or (None, None).
+    skip_label: ignore detections with this label (the object in the gripper, which
+    hangs in view: it is neither the target nor a neighbour on the table)."""
     if ctx.pixel_to_table is None or (frame := _fresh_frame(ctx)) is None:
         return None, None
     try:
@@ -464,6 +484,8 @@ def _look_around(ctx: "SkillContext", obj: SceneObject, x: float, y: float,
         return None, None
     target, best_d, others = None, MAX_REFINE_SHIFT_M, []
     for d in dets:
+        if skip_label is not None and d.label == skip_label:
+            continue
         xy = ctx.pixel_to_table(*d.point_px, z_plane)
         if xy is None:
             continue
@@ -482,6 +504,8 @@ def _look_around(ctx: "SkillContext", obj: SceneObject, x: float, y: float,
         else:
             others.append((d.label, xy, width, d.point_px))
     table = _table(ctx)
+    if widths is not None and target is not None and target[3] is not None:
+        widths.append(target[3])
     for label, xy, width, px in others:
         if math.hypot(xy[0] - x, xy[1] - y) <= 0.02:     # don't add the target twice
             continue
@@ -548,7 +572,8 @@ def _neighbours(ctx: "SkillContext", *exclude: SceneObject | None) -> list[tuple
             if o.id not in skip and o.status in ("on_table", "placed")]
 
 
-def _look_from_above(ctx: "SkillContext", obj: SceneObject, x: float, y: float):
+def _look_from_above(ctx: "SkillContext", obj: SceneObject, x: float, y: float,
+                     skip_label: str | None = None, widths: list | None = None):
     """Before going anywhere near the object, look at it from high above it
     (clear of anything on the table) and triangulate with the scan's view: its
     real centre and height. Returns (x, y, height) or None."""
@@ -562,7 +587,7 @@ def _look_from_above(ctx: "SkillContext", obj: SceneObject, x: float, y: float):
         if not any(ctx.controller.move_tool(lx, ly, table + z, pitch_deg=None, tool="grasp").ok
                    for z in LOOK_HEIGHTS_M):
             continue
-        _xy, ray = _look_around(ctx, obj, x, y, table + PROBE_ABOVE_TABLE_M)
+        _xy, ray = _look_around(ctx, obj, x, y, table + PROBE_ABOVE_TABLE_M, skip_label, widths)
         if (c := triangulate(obj.ray, ray)) is not None:
             break
     if c is None or not 0.004 < c.point[2] - table < MAX_TRI_MID_M:
@@ -721,10 +746,44 @@ def pick(ctx: "SkillContext", obj: SceneObject) -> SkillResult:
 
     ctx.scene.set_status(obj.id, "held", x, y)
     obj.height = round(height, 3)
-    obj.grasp = {"style": "top", "pitch": ap.pitch, "roll": ap.roll}
+    obj.grasp = {"style": "top", "pitch": ap.pitch, "roll": ap.roll,
+                 "offset": _held_offset(ctx, height, -shift)}
     return SkillResult(True, f"holding {obj.id} ({obj.label})",
                        {"height_m": obj.height, "width_m": round(width, 3), "gripper_deg": round(_gripper_deg(ctx), 1),
                         "approach_pitch": ap.pitch, "wrist_roll": ap.roll})
+
+
+def _held_offset(ctx: "SkillContext", height: float, lateral: float) -> tuple[float, float]:
+    """Where the held object's centre sits in the gripper: (along the closing axis,
+    along the approach axis) from the grasp point, in metres.
+
+    Sideways it is where pick put it: just inside the fixed finger, `lateral` from
+    the grasp point (1-2 cm). Along the axis the grip depth says ~0, but the
+    object ends up lower once lifted (sim: 10-13 mm; it settles in the jaws), so
+    measure it: the palm ToF looks down the axis at the object's top. Placing
+    ON something small (a 5 cm cup top) needs both: aiming the grasp point
+    instead of the object dropped blocks on the rim (stack eval 2026-12-07)."""
+    axial = height / 2 - min(0.5 * height, MAX_GRASP_DEPTH_M)
+    hit = _tof_hit(ctx)
+    if hit is not None:
+        g, a = (np.asarray(v, float) for v in ctx.controller.tool_pose("grasp"))
+        top = float((hit - g) @ a)             # the object's top, along the axis from the grasp point
+        if -height <= top <= HELD_TOP_MAX_M:   # else the beam missed it (narrow object) and saw the table
+            axial = top + height / 2
+    return round(lateral, 4), round(axial, 4)
+
+
+def _aim_held(ap: "Approach", centre: np.ndarray, offset: tuple[float, float]) -> None:
+    """Set ap.target (the grasp point) so the held object's centre ends up at `centre`."""
+    lateral, axial = offset
+    t = np.asarray(centre, float) - ap.a * axial
+    if lateral:
+        ap.target = t
+        try:
+            t = t - ap.closing_axis() * lateral
+        except Exception:  # noqa: BLE001 - unreachable at this pitch/roll: adapt() rejects it
+            pass
+    ap.target = t
 
 
 # ----------------------------------------------------------------- place
@@ -733,9 +792,21 @@ def place(ctx: "SkillContext", held: SceneObject, x: float, y: float, target: Sc
     """Lower the held object onto (x, y): onto `target`'s top, or the table."""
     g, table = ctx.cfg.gripper, _table(ctx)
     held_h = held.height or 0.03
-    hang = held_h - min(0.5 * held_h, MAX_GRASP_DEPTH_M)   # object bottom is this far below the grasp point
-    surface = table + (target.height or DEFAULT_TARGET_H_M) if target is not None else table
+    offset = tuple((held.grasp or {}).get("offset") or (0.0, held_h / 2 - min(0.5 * held_h, MAX_GRASP_DEPTH_M)))
+    hang = offset[1] + held_h / 2              # object bottom is about this far below the grasp point
+    if target is not None and target.height is None and target.est_height is None:
+        # How tall is it, and where exactly? A cup is 8 cm, not the 5 cm we'd assume,
+        # and the scan puts tall things too far out: lowering onto a guess clipped
+        # the can's rim and knocked it over (stack eval 2026-12-07). Two views tell.
+        widths: list = []
+        if (seen := _look_from_above(ctx, target, x, y, skip_label=held.label, widths=widths)) is not None:
+            x, y = seen[0], seen[1]
+            target.est_height = round(seen[2], 3)
+            if widths:          # from above: its footprint (the scan's oblique box also has its sides)
+                target.width = round(widths[-1], 3)
+    surface = table + (target.height or target.est_height or DEFAULT_TARGET_H_M) if target is not None else table
     z_release = surface + hang + 0.015                        # let go ~1.5 cm above the surface
+    centre_z = surface + held_h / 2 + 0.015                   # ...i.e. the object's centre here
     z_travel = max(HOVER_Z_M, z_release + 0.05)
 
     if (held.grasp or {}).get("style") == "side":
@@ -750,10 +821,23 @@ def place(ctx: "SkillContext", held: SceneObject, x: float, y: float, target: Sc
         steep = None if (dx, dy) == (0.0, 0.0) else PLACE_STEEP_PITCHES
         if ap := Approach.plan(ctx, x + dx, y + dy, z_release, hover_z=z_travel,
                                min_hover_z=z_release + 0.04, avoid=avoid, pitches=steep):
+            c = np.array([x + dx, y + dy, centre_z])
+            if not ap.adapt(prepare=lambda a, c=c: _aim_held(a, c, offset)):
+                ap = None
+                continue
             if dx or dy:
                 log.info("placing %.0f mm off the centre of %s: the centre is out of reach",
                          math.hypot(dx, dy) * 1000, where)
             break
+    if ap is None and target is not None:
+        # Near the base the tilted line's hover is out of reach: come straight down.
+        if ap := Approach.plan(ctx, x, y, z_release, hover_z=z_travel, min_hover_z=z_release + 0.04,
+                               avoid=avoid, vertical=True):
+            c = np.array([x, y, centre_z])
+            if ap.adapt(prepare=lambda a, c=c: _aim_held(a, c, offset)):
+                log.info("placing on %s from straight above at pitch %.0f", where, ap.pitch)
+            else:
+                ap = None
     if ap is None:
         return SkillResult(False, f"place failed: no reachable approach to {where}")
     _carry_over(ctx, ap, avoid, max(hang, _fingers(ctx).tip_below_grasp))
@@ -764,7 +848,7 @@ def place(ctx: "SkillContext", held: SceneObject, x: float, y: float, target: Sc
         return SkillResult(False, f"lost the {held.label} on the way to {where}")
     if target is not None:
         # Re-locate the target from close up (its scan position can be a few cm off).
-        mid = table + (target.height or DEFAULT_TARGET_H_M) / 2
+        mid = table + (target.height or target.est_height or DEFAULT_TARGET_H_M) / 2
         if xy := _relocate(ctx, target, x, y, mid):
             if math.hypot(xy[0] - x, xy[1] - y) > 0.004:
                 x, y = xy
@@ -774,12 +858,12 @@ def place(ctx: "SkillContext", held: SceneObject, x: float, y: float, target: Sc
                 else:
                     ap.pitches = PLACE_STEEP_PITCHES
                 for dx, dy in _place_nudges(x, y, target):
-                    ap.retarget(x + dx, y + dy)
-                    if ap.adapt():
+                    c = np.array([x + dx, y + dy, centre_z])
+                    if ap.adapt(prepare=lambda a, c=c: _aim_held(a, c, offset)):
                         x, y = x + dx, y + dy
                         break
                 else:
-                    ap.retarget(x, y)       # nothing reaches: the move below says why
+                    _aim_held(ap, np.array([x, y, centre_z]), offset)   # nothing reaches: the move below says why
                 if err := ap.move(ap.hover()):
                     return SkillResult(False, f"place failed re-aiming at {where}: {err}")
     if err := ap.move(ap.target, slow=True):
@@ -790,7 +874,23 @@ def place(ctx: "SkillContext", held: SceneObject, x: float, y: float, target: Sc
         # fine for placing - let go right here.
     ctx.controller.set_gripper(g.pregrasp_deg)
     time.sleep(0.4)
+    if target is not None:
+        # Straight up first: backing out along a tilted line also moves sideways,
+        # and the open fins dragged the cup (and the block on it) off its spot.
+        _rise(ctx, None, RELEASE_LIFT_M)
     ap.move(ap.hover())
+    if target is not None:
+        # Back off up the line until the fingertips clear the new, taller stack:
+        # from the low hover the next move (home) swept the jaw through a block
+        # just put on a cup (stack eval 2026-12-07).
+        clear = surface + held_h + _fingers(ctx).tip_below_grasp + STACK_CLEAR_M
+        q = ctx.controller.joint_positions()
+        from ..arm.kinematics import fk
+        z_now = float(fk([q[n] for n in ARM_JOINTS], "grasp", ctx.controller.kin.tools)[0][2])
+        if z_now < clear:
+            for z in np.arange(clear, z_now, -0.01):
+                if ap.move(ap.at_height(float(z))) is None or _rise(ctx, None, float(z) - z_now) is None:
+                    break
     return _check_landed(ctx, held, x, y, target, where, surface, held_h, ap)
 
 
@@ -823,17 +923,19 @@ def _check_landed(ctx: "SkillContext", held: SceneObject, x: float, y: float, ta
     # Look where it landed before saying it's done: a released object can bounce
     # off a rim or tip and roll (eval: "placed" while the can lay 8-19 cm from the
     # bowl, 2026-11-30..12-02). Without a camera calibration we can't check.
+    x0, y0 = x, y                                  # where we let go
     if ctx.pixel_to_table is not None:
         tol = max(PLACE_LAND_TOL_M, PLACE_LAND_FRAC * (target.width or 0.0)) if target is not None \
             else PLACE_LAND_TOL_M
         mid = surface + held_h / 2
-        landed = _relocate(ctx, held, x, y, mid, search_m=PLACE_LOOK_M)
+        rays: list = []
+        landed = _relocate(ctx, held, x, y, mid, search_m=PLACE_LOOK_M, rays=rays)
         if landed is None:
             # right under the jaw the fingers can hide it from the wrist camera:
             # back further up the line and look again
             for up in PLACE_RELOOK_UP_M:
                 if not _rise(ctx, ap, up):
-                    if landed := _relocate(ctx, held, x, y, mid, search_m=PLACE_LOOK_M):
+                    if landed := _relocate(ctx, held, x, y, mid, search_m=PLACE_LOOK_M, rays=rays):
                         break
         if landed is None:
             ctx.scene.set_status(held.id, "missing")
@@ -846,6 +948,49 @@ def _check_landed(ctx: "SkillContext", held: SceneObject, x: float, y: float, ta
                                       f"{off * 100:.0f} cm away at ({landed[0]:.2f}, {landed[1]:.2f}); "
                                       f"rescan and try again", {"x": round(landed[0], 3), "y": round(landed[1], 3)})
         x, y = landed
+    # On top of something: seen from above, a block that slid off and lies right
+    # next to the target looks the same as one on it (4 "placed" that weren't in
+    # the stack eval, 2026-12-07). The ToF tells the heights apart.
+    # (At the RELEASE point: the camera's "landed" spot assumes it's at the top's
+    # height, and a block that rolled off onto the table looked right there.)
+    if target is not None:
+        # 1. The ToF, if its beam is on the release spot. It can only CONFIRM: on a
+        #    wide target (the bowl) the object may have slid a few cm and still be on it.
+        on_top, tof_says = None, None
+        hit = _tof_hit(ctx)
+        if hit is not None and math.hypot(hit[0] - x0, hit[1] - y0) < PLACE_TOF_NEAR_M:
+            tof_says = bool(hit[2] >= surface + PLACE_TOF_ON_FRAC * held_h)   # (np.bool_ is never "is False")
+            on_top = True if tof_says else None
+            log.info("ToF after release: top at %.0f mm, the %s's top is %.0f mm", 1000 * (hit[2] - _table(ctx)),
+                     where, 1000 * (surface - _table(ctx)))
+        if on_top is None:
+            # 2. Look from the scan pose too; the two views give the object's real height.
+            if ctx.pixel_to_table is not None and rays and rays[-1] is not None \
+                    and ctx.controller.move_to_named("scan").ok:
+                second: list = []
+                _relocate(ctx, held, x, y, mid, search_m=PLACE_LOOK_M, rays=second)
+                c = triangulate(rays[-1], second[0]) if second else None
+                if c is None:
+                    log.info("can't tell if the %s stayed on %s (seen again: %s)", held.label, where, bool(second))
+                else:
+                    on_top = float(c.point[2]) >= surface
+                    log.info("two views after release: %s's middle at %.0f mm, the %s's top is %.0f mm",
+                             held.label, 1000 * (c.point[2] - _table(ctx)), where, 1000 * (surface - _table(ctx)))
+        wide = (target.width or 0.0) >= WIDE_TARGET_M
+        if on_top is None and (tof_says is False and not wide):
+            on_top = False                  # small top and nothing on it at the release spot
+        if on_top is None and wide:
+            on_top = True                   # (the camera's landing check above still applies)
+        if on_top is False:
+            ctx.scene.set_status(held.id, "missing")
+            return SkillResult(False, f"let go of the {held.label} over {where}, but it isn't on top of it "
+                                      f"(it slid or fell off); rescan")
+        if on_top is None:
+            # No evidence either way. Saying "done" when it fell off is the worse
+            # mistake (the planner moves on); a rescan settles it.
+            ctx.scene.set_status(held.id, "placed", x, y)
+            return SkillResult(False, f"let go of the {held.label} over {where}, but I couldn't check that it "
+                                      f"stayed on top; rescan to see where it is")
     ctx.scene.set_status(held.id, "placed", x, y)
     return SkillResult(True, f"placed {held.id} ({held.label}) on {where}")
 

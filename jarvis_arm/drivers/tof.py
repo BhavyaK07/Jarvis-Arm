@@ -1,6 +1,6 @@
 """VL53L1X time-of-flight sensor in the gripper (final approach + grasp check).
 
-Wiring (Pi 5 header): VIN -> 3.3 V (pin 1), GND -> pin 6, SDA -> GPIO2 (pin 3),
+Wiring (Pi 4 header; same pins on any 40-pin Pi): VIN -> 3.3 V (pin 1), GND -> pin 6, SDA -> GPIO2 (pin 3),
 SCL -> GPIO3 (pin 5). XSHUT/GPIO1 can stay unconnected. Enable I2C
 (`sudo raspi-config` -> Interface Options -> I2C), then `i2cdetect -y 1` must
 show 29. If it doesn't, and the board has a second chip on it (e.g. "GY-53"),

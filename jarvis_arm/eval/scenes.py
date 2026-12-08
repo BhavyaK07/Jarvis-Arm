@@ -80,26 +80,27 @@ def in_view(cfg: Config, pts: list[tuple[float, float, float]]) -> bool:
 
 
 def sample_scene(cfg: Config, seed: int, labels: list[str] | None = None, keep_clear: list[str] = (),
-                 random_yaw: bool = True) -> Scene:
+                 random_yaw: bool = True, place_targets: tuple[str, ...] = (TARGET,)) -> Scene:
     """`labels`: which eval objects to place (default all); `keep_clear`: named
-    locations that must stay free."""
+    locations that must stay free; `place_targets`: objects only placed onto, never
+    picked, so they may sit out to place reach instead of pick reach."""
     rng = random.Random(seed)
     pick_r = cfg.workspace.max_pick_radius_m
     objects = [o for o in EVAL_OBJECTS if labels is None or o.label in labels]
     locs = [tuple(cfg.locations[n]) for n in keep_clear]
     for _restart in range(200):          # greedy placement can paint itself into a corner: start over
-        out = _place(cfg, rng, objects, locs, pick_r, random_yaw, max_tries=200)
+        out = _place(cfg, rng, objects, locs, pick_r, random_yaw, max_tries=200, place_targets=place_targets)
         if out is not None:
             return Scene(seed, out)
     raise RuntimeError(f"seed {seed}: could not fit {[o.label for o in objects]} in view")
 
 
-def _place(cfg, rng, objects, locs, pick_r, random_yaw, max_tries):
+def _place(cfg, rng, objects, locs, pick_r, random_yaw, max_tries, place_targets=(TARGET,)):
     placed: list[tuple[float, float, float]] = []       # (x, y, footprint radius)
     out = []
     # the big bowl first: it is the hardest to fit
     for o in sorted(objects, key=lambda o: -footprint_r(o)):
-        lo, hi = (MIN_PLACE_R_M, MAX_PLACE_R_M) if o.label == TARGET else (MIN_PICK_R_M, pick_r)
+        lo, hi = (MIN_PLACE_R_M, MAX_PLACE_R_M) if o.label in place_targets else (MIN_PICK_R_M, pick_r)
         fr = footprint_r(o)
         for _ in range(max_tries):
             r = math.sqrt(rng.uniform(lo * lo, hi * hi))           # uniform over the area

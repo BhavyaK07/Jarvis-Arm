@@ -26,7 +26,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--agent", choices=["scripted", "gemini"], default="scripted")
     r.add_argument("--workers", type=int, default=1, help="parallel sim processes")
     r.add_argument("--only", type=int, nargs="+", help="run just these trial indices")
-    r.add_argument("--kinds", nargs="+", choices=["place_in", "place_at", "give", "pick"])
+    r.add_argument("--kinds", nargs="+", choices=["place_in", "place_at", "give", "pick", "stack"])
     r.add_argument("--out", help="results .jsonl (default logs/eval/<time>-<fingers>-<agent>.jsonl)")
     r.add_argument("--config")
     r.add_argument("--viewer", action="store_true", help="watch in the MuJoCo viewer (macOS: mjpython, 1 worker)")

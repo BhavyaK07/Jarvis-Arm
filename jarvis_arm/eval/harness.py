@@ -22,7 +22,7 @@ from multiprocessing import get_context
 from pathlib import Path
 
 from ..config import Config, load_config
-from .scenes import sample_scene
+from .scenes import TARGET, sample_scene
 from .tasks import Task, held_now, judge, sample_task
 
 log = logging.getLogger(__name__)
@@ -39,7 +39,8 @@ def build_trial(base: Config, index: int, base_seed: int, fingers: str, kinds=No
     seed = base_seed + index
     task = sample_task(seed, kinds)
     keep = [task.location] if task.location else []
-    scene = sample_scene(base, seed, task.labels, keep_clear=keep)
+    far = (TARGET, task.onto) if task.onto else (TARGET,)      # only placed onto: may sit out to place reach
+    scene = sample_scene(base, seed, task.labels, keep_clear=keep, place_targets=far)
     cfg = base.model_copy(deep=True)
     cfg.mode = "sim"
     cfg.gripper.fingers = fingers

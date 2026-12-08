@@ -73,3 +73,15 @@ def triangulate(r1: Ray | None, r2: Ray | None) -> Crossing | None:
     if gap > MAX_GAP_M:
         return None
     return Crossing((c1 + c2) / 2, gap, angle)
+
+
+def point_at_height(ray: Ray | None, z: float) -> tuple[float, float] | None:
+    """(x, y) where the viewing ray passes height z. A scan sighting projected onto
+    the table puts a tall object too far out; at the object's mid-height it's right."""
+    if ray is None:
+        return None
+    (x1, y1, z1), (x2, y2, z2) = ray
+    if abs(z2 - z1) < 1e-9:
+        return None
+    s = (z - z1) / (z2 - z1)
+    return x1 + s * (x2 - x1), y1 + s * (y2 - y1)

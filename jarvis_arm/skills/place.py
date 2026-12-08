@@ -1,9 +1,12 @@
 """Place the held object on/in another object, or at a named table location."""
 from __future__ import annotations
 
+import math
+
 from pydantic import BaseModel, Field, model_validator
 
 from ..arm.safety import SafetyViolation, check_workspace
+from ..perception.triangulate import point_at_height
 from . import manipulation
 from .context import SkillContext
 from .registry import SkillRegistry, SkillResult
@@ -36,6 +39,15 @@ def register(reg: SkillRegistry) -> None:
             if tgt.id == held.id:
                 return SkillResult(False, "cannot place an object on itself")
             x, y, where = tgt.x, tgt.y, f"{tgt.id} ({tgt.label})"
+            # The scan's x, y is where its line of sight to the object's middle meets
+            # the TABLE: several cm too far out for a tall target (red cup at 34 cm
+            # read as 39 cm and was refused as out of reach). Use its likely middle.
+            # (Only if x, y IS that table hit: a later close-up look moves x, y but not the ray.)
+            table = ctx.cfg.workspace.table_z_m
+            on_table = point_at_height(tgt.ray, table)
+            if not ctx.simulated and on_table and math.dist(on_table, (x, y)) < 0.005:
+                h = tgt.height or tgt.est_height or manipulation.DEFAULT_TARGET_H_M
+                x, y = point_at_height(tgt.ray, table + h / 2)
         else:
             tgt = None
             loc = ctx.cfg.locations.get(args.location)
