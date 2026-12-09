@@ -65,6 +65,8 @@ PLACE_LOOK_M = 0.25        # after letting go, look this far around for where it
 PLACE_RELOOK_UP_M = (0.04, 0.08)   # ...and if hidden by the jaw, again from this much higher up the line
 HELD_TOP_MAX_M = 0.03      # a held object's top further down the axis than this = the ToF missed it
 WIDE_TARGET_M = 0.08       # a target this wide (the bowl) can hold an object that slid off the release spot
+PLACE_ALIGN_LOOKS = 3      # at most this many looks to line up over a place target
+PLACE_ALIGN_TOL_M = 0.003  # ...stop when a look moves it by no more than this
 RELEASE_LIFT_M = 0.04      # after letting go ON something, first lift straight up this far
 STACK_CLEAR_M = 0.03       # after placing ON something, fingertips this far above the new top before leaving
 PLACE_TOF_NEAR_M = 0.015   # after placing ON something: if the ToF beam lands this close to where we let go,
@@ -848,24 +850,30 @@ def place(ctx: "SkillContext", held: SceneObject, x: float, y: float, target: Sc
         return SkillResult(False, f"lost the {held.label} on the way to {where}")
     if target is not None:
         # Re-locate the target from close up (its scan position can be a few cm off).
+        # Coarse-to-fine: look, re-aim, look again from there, until a look moves
+        # it by no more than PLACE_ALIGN_TOL_M (one look left cm-level misses).
         mid = table + (target.height or target.est_height or DEFAULT_TARGET_H_M) / 2
-        if xy := _relocate(ctx, target, x, y, mid):
-            if math.hypot(xy[0] - x, xy[1] - y) > 0.004:
-                x, y = xy
-                if ap.pitch not in PLACE_STEEP_PITCHES:
-                    # (planned shallow for the centre: keep that pitch)
-                    ap.pitches = (ap.pitch,)
-                else:
-                    ap.pitches = PLACE_STEEP_PITCHES
-                for dx, dy in _place_nudges(x, y, target):
-                    c = np.array([x + dx, y + dy, centre_z])
-                    if ap.adapt(prepare=lambda a, c=c: _aim_held(a, c, offset)):
-                        x, y = x + dx, y + dy
-                        break
-                else:
-                    _aim_held(ap, np.array([x, y, centre_z]), offset)   # nothing reaches: the move below says why
-                if err := ap.move(ap.hover()):
-                    return SkillResult(False, f"place failed re-aiming at {where}: {err}")
+        tx, ty = x, y                       # best estimate of the target (x, y = where we aim)
+        for _look in range(PLACE_ALIGN_LOOKS):
+            xy = _relocate(ctx, target, tx, ty, mid)
+            if xy is None or math.hypot(xy[0] - tx, xy[1] - ty) <= PLACE_ALIGN_TOL_M:
+                break
+            tx, ty = xy
+            if ap.pitch not in PLACE_STEEP_PITCHES:
+                # (planned shallow for the centre: keep that pitch)
+                ap.pitches = (ap.pitch,)
+            else:
+                ap.pitches = PLACE_STEEP_PITCHES
+            for dx, dy in _place_nudges(tx, ty, target):
+                c = np.array([tx + dx, ty + dy, centre_z])
+                if ap.adapt(prepare=lambda a, c=c: _aim_held(a, c, offset)):
+                    x, y = tx + dx, ty + dy
+                    break
+            else:
+                x, y = tx, ty
+                _aim_held(ap, np.array([x, y, centre_z]), offset)   # nothing reaches: the move below says why
+            if err := ap.move(ap.hover()):
+                return SkillResult(False, f"place failed re-aiming at {where}: {err}")
     if err := ap.move(ap.target, slow=True):
         if "contact" not in err:
             ap.move(ap.hover())
