@@ -157,6 +157,8 @@ Finishing:
 - After a task that moved two or more objects, scan once more and check that each one ended up where \
 it should. An object that fell or bounced away shows up as 'missing', with a new 'on_table' id where it \
 really is. Fix anything that isn't right, or report it.
+- A failed pick, place or handover is NOT done, even if a later scan looks fine: redo it (pick the \
+object up again and place it again) until it succeeds, or finish(success=false).
 - When the task is done, or cannot be done, call finish(success, summary). The summary is one short \
 sentence for the user, saying what you actually did (and what failed, if anything).
 - Keep it short: don't call say for routine progress; finish reports the result.
@@ -253,6 +255,7 @@ class GeminiAgent:
     """
 
     LOOK_SKILLS = ("scan", "find")
+    ACTION_SKILLS = ("pick", "place", "handover")   # a failure here blocks finish(success=true)
 
     def __init__(self, cfg: "AgentCfg", api_key: str | None, *, client: Any | None = None,
                  scene: SceneProvider | None = None, frame: FrameProvider | None = None,
@@ -275,6 +278,8 @@ class GeminiAgent:
         pending: Any = [{"type": "text", "text": self._opening(instruction)}]
         prev_id: str | None = None
         last: SkillResult | None = None
+        failed_action: tuple[str, str] | None = None   # latest action skill, if it failed
+        pushed_back = False
         run_id = time.strftime("%Y%m%d-%H%M%S")
 
         for turn in range(self.cfg.max_turns):
@@ -293,7 +298,7 @@ class GeminiAgent:
             self._log(run_id, turn, instruction, resp, calls, text, time.monotonic() - t0)
 
             if not calls:   # plain text instead of finish(): accept it as the summary
-                ok = last.ok if last is not None else False
+                ok = (last.ok if last is not None else False) and failed_action is None
                 return TaskResult(ok, text.strip() or ("done" if ok else "I couldn't work out how to do that"))
 
             results = []
@@ -305,8 +310,22 @@ class GeminiAgent:
                     continue
                 if name == "finish":
                     summary = str(args.get("summary") or "").strip()
-                    return TaskResult(bool(args.get("success")), summary or "done")
+                    success = bool(args.get("success"))
+                    if success and failed_action is not None:
+                        # The robot said its last action failed; don't let a rescan talk over it.
+                        if not pushed_back:
+                            pushed_back = True
+                            results.append(self._result(cid, name, SkillResult(False, (
+                                f"not finished: your last {failed_action[0]} failed ({failed_action[1]}). "
+                                "Redo it until it succeeds, or finish(success=false)."))))
+                            continue
+                        log.warning("agent claimed success after a failed %s; reporting failure",
+                                    failed_action[0])
+                        return TaskResult(False, f"I'm not sure it worked: {failed_action[1]}")
+                    return TaskResult(success, summary or "done")
                 last = call(name, dict(args))   # TaskAborted propagates to the TaskRunner
+                if name in self.ACTION_SKILLS:
+                    failed_action = None if last.ok else (name, last.message)
                 results.append(self._result(cid, name, last, with_frame=name in self.LOOK_SKILLS and last.ok))
             pending = results
 

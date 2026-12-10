@@ -168,3 +168,41 @@ def test_rate_limit_is_a_task_failure_not_a_crash(mock_ctx, registry, cfg):
     res = runner.run_sync("put the red cup in the bowl")
     assert not res.ok and "request limit" in res.summary
     assert len(model.requests) == 1          # a daily quota is not retried
+
+
+def test_cannot_claim_success_over_a_failed_action(mock_ctx, registry, cfg):
+    # Eval trials 17/29 (2026-12-09): place said it failed, the model rescanned and claimed success.
+    def policy(turn, req):
+        if turn == 0:
+            return [fc("pick", object_id="obj99")]
+        if turn == 1:
+            return [fc("scan")]
+        if turn == 2:
+            return [fc("finish", success=True, summary="Done!")]
+        assert turn == 3
+        pushback = result_of(req)
+        assert not pushback["ok"] and "last pick failed" in pushback["message"]
+        return [fc("finish", success=True, summary="Done, really.")]
+
+    _, runner = make(cfg, mock_ctx, registry, policy)
+    res = runner.run_sync("pick up the thing")
+    assert not res.ok and "not sure it worked" in res.summary
+
+
+def test_a_retried_action_clears_the_failure(mock_ctx, registry, cfg):
+    ids = {}
+
+    def policy(turn, req):
+        if turn == 0:
+            return [fc("pick", object_id="obj99")]
+        if turn == 1:
+            return [fc("scan")]
+        if turn == 2:
+            ids.update({o["label"]: o["id"] for o in result_of(req)["data"]["objects"]})
+            return [fc("pick", object_id=ids["red cup"])]
+        assert result_of(req)["ok"]
+        return [fc("finish", success=True, summary="Holding the red cup.")]
+
+    _, runner = make(cfg, mock_ctx, registry, policy)
+    res = runner.run_sync("pick up the red cup")
+    assert res.ok and res.summary == "Holding the red cup."
