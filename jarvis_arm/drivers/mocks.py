@@ -55,9 +55,7 @@ class MockServoBus:
     def set_torque(self, ids: Iterable[int], enable: bool) -> None:
         self._advance()
         for i in ids:
-            self._torque[i] = enable
-            if enable:
-                self._goal[i] = self._pos[i]
+            self._torque[i] = enable   # like a real STS3215: torque on drives to the stored goal
 
     def sync_write_goals(self, goals: dict[int, int], speed: int) -> None:
         self._advance()

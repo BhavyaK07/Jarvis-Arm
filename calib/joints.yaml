@@ -1,0 +1,60 @@
+# Written by jarvis_arm.tools.joint_calib. Real-arm joint calibration:
+# offset_ticks = raw tick at joint angle 0 (sim convention), sign = tick
+# direction for +angle, limits = measured travel minus 3 deg.
+calibrated: '2026-12-12'
+port: /dev/cu.usbmodem5C931498341
+joints:
+  shoulder_pan:
+    offset_ticks: 555
+    sign: -1
+    min_deg: -110.0
+    max_deg: 108.1
+    notes:
+    - 'its travel crosses the servo''s 4095->0 wrap point (ticks -709..1911). The
+      arm can''t drive across it. Fix: take the horn off, turn the servo to tick 2048
+      (the middle), refit the horn with the joint mid-travel, and calibrate again'
+  shoulder_lift:
+    offset_ticks: 239
+    sign: 1
+    min_deg: -98.5
+    max_deg: 100.0
+    notes:
+    - 'its travel crosses the servo''s 4095->0 wrap point (ticks -916..1554). The
+      arm can''t drive across it. Fix: take the horn off, turn the servo to tick 2048
+      (the middle), refit the horn with the joint mid-travel, and calibrate again'
+  elbow_flex:
+    offset_ticks: 343
+    sign: -1
+    min_deg: -87.3
+    max_deg: 96.0
+    notes:
+    - 'its travel crosses the servo''s 4095->0 wrap point (ticks -804..1370). The
+      arm can''t drive across it. Fix: take the horn off, turn the servo to tick 2048
+      (the middle), refit the horn with the joint mid-travel, and calibrate again'
+  wrist_flex:
+    offset_ticks: 3483
+    sign: 1
+    min_deg: -95.0
+    max_deg: 95.0
+    notes:
+    - 'its travel crosses the servo''s 4095->0 wrap point (ticks 2292..4651). The
+      arm can''t drive across it. Fix: take the horn off, turn the servo to tick 2048
+      (the middle), refit the horn with the joint mid-travel, and calibrate again'
+  wrist_roll:
+    offset_ticks: 2582
+    sign: -1
+    min_deg: -157.0
+    max_deg: 162.0
+    notes:
+    - 'its travel crosses the servo''s 4095->0 wrap point (ticks 641..4455). The arm
+      can''t drive across it. Fix: take the horn off, turn the servo to tick 2048
+      (the middle), refit the horn with the joint mid-travel, and calibrate again'
+  gripper:
+    offset_ticks: 3117
+    sign: 1
+    min_deg: -7.4
+    max_deg: 100.0
+    notes:
+    - 'its travel crosses the servo''s 4095->0 wrap point (ticks 2998..4441). The
+      arm can''t drive across it. Fix: take the horn off, turn the servo to tick 2048
+      (the middle), refit the horn with the joint mid-travel, and calibrate again'

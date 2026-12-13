@@ -149,3 +149,80 @@ def test_apply_without_a_file_or_with_a_missing_joint(cfg, tmp_path):
     bad.write_text("joints:\n  shoulder_pan: {offset_ticks: 2000, sign: 1, min_deg: -100, max_deg: 100}\n")
     with pytest.raises(ValueError, match="shoulder_lift"):
         jc.apply_calibration(cfg, bad)
+
+
+# ---------------------------------------------------------------- --fix-wrap
+class OffsetBus:
+    """Servos with a homing-offset register: reading = actual - offset (mod one turn).
+    sign=-1 plays a servo that adds it instead."""
+
+    def __init__(self, actual, sign=1):
+        self.actual, self.sign = dict(actual), sign
+        self.ofs = {i: 0 for i in actual}
+        self.torque = {i: True for i in actual}
+
+    def set_torque(self, ids, enable):
+        for i in ids:
+            self.torque[i] = enable
+
+    def read_homing_offset(self, i):
+        return self.ofs[i]
+
+    def write_homing_offset(self, i, v):
+        assert -2047 <= v <= 2047 and not self.torque[i]
+        self.ofs[i] = v
+
+    def read_positions(self, ids):
+        return {i: (self.actual[i] - self.sign * self.ofs[i]) % 4096 for i in ids}
+
+
+USER_CAL = """# Written by jarvis_arm.tools.joint_calib.
+calibrated: '2026-12-12'
+joints:
+  shoulder_pan: {offset_ticks: 555, sign: -1, min_deg: -110.0, max_deg: 108.1, notes: ["its travel crosses the servo's 4095->0 wrap point (ticks -709..1911)"]}
+  shoulder_lift: {offset_ticks: 239, sign: 1, min_deg: -98.5, max_deg: 100.0}
+  elbow_flex: {offset_ticks: 343, sign: -1, min_deg: -87.3, max_deg: 96.0}
+  wrist_flex: {offset_ticks: 3483, sign: 1, min_deg: -95.0, max_deg: 95.0}
+  wrist_roll: {offset_ticks: 2582, sign: -1, min_deg: -157.0, max_deg: 162.0}
+  gripper: {offset_ticks: 3117, sign: 1, min_deg: -7.4, max_deg: 100.0}
+"""
+
+
+@pytest.mark.parametrize("servo_sign", [1, -1])
+def test_fix_wrap_recentres_and_keeps_the_angles(cfg, tmp_path, servo_sign):
+    # The user's real calibration (2026-12-12): every joint crossed the wrap point.
+    path = tmp_path / "joints.yaml"
+    path.write_text(USER_CAL)
+    with pytest.raises(jc.CalibrationError, match="--fix-wrap"):
+        jc.apply_calibration(load_config(), path)
+
+    old = load_config()
+    raw = jc.yaml.safe_load(USER_CAL)["joints"]
+    old.joints = [j.model_copy(update={k: raw[j.name][k] for k in ("offset_ticks", "sign", "min_deg", "max_deg")})
+                  for j in old.joints]
+    pose = {"shoulder_pan": 100.0, "shoulder_lift": -90.0, "elbow_flex": 90.0, "wrist_flex": 0.0,
+            "wrist_roll": 160.0, "gripper": 0.0}              # near the ends: across the wrap for most
+    bus = OffsetBus({j.id: round(j.offset_ticks + j.sign * pose[j.name] / jc.DEG_PER_TICK) % 4096
+                     for j in old.joints}, servo_sign)
+    out = []
+    assert jc.fix_wrap(bus, cfg, path, say=out.append), out
+
+    new = load_config()
+    assert jc.apply_calibration(new, path)                       # no longer refused
+    jm = JointMap(new.joints)
+    read = bus.read_positions([j.id for j in new.joints])
+    for j in new.joints:
+        assert abs(jm.ticks_to_deg(j.name, read[j.id]) - pose[j.name]) < 0.2, j.name
+        assert not jc.crosses_wrap(j.offset_ticks, j.sign, j.min_deg, j.max_deg)
+    text = path.read_text()
+    assert text.startswith("# Written by") and "wrap point" not in text and "homing offset written" in text
+
+
+def test_fix_wrap_restores_the_offset_if_the_reading_is_wrong(cfg, tmp_path):
+    path = tmp_path / "joints.yaml"
+    path.write_text(USER_CAL)
+    bus = OffsetBus({j.id: 1000 for j in cfg.joints})
+    bus.read_positions = lambda ids: {i: 1000 for i in ids}      # reading ignores the offset
+    out = []
+    assert not jc.fix_wrap(bus, cfg, path, say=out.append)
+    assert all(v == 0 for v in bus.ofs.values()) and path.read_text() == USER_CAL

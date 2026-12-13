@@ -49,6 +49,13 @@ ZERO_SAMPLES = 10
 MIN_VOLTS, MAX_VOLTS = 10.5, 13.5
 SHOW_DEG = 30.0             # the "which way is +" picture turns the joint this much
 GRIPPER = "gripper"
+WRAP_NOTE = "its travel crosses the servo's 4095->0 wrap point"
+MID_TICK = TICKS_PER_REV // 2
+SHIFT_TOL_TICKS = 12        # the arm may settle a little while the offset is written
+
+
+class CalibrationError(ValueError):
+    """calib/joints.yaml exists but the arm must not move with it."""
 
 
 def unwrap(ticks: int, ref: int) -> int:
@@ -191,9 +198,8 @@ class Calibrator:
         # the driver clamps ticks to 0..4095: a travel crossing the wrap point can't be commanded
         a, b = res.ref_ticks + res.lo_ticks, res.ref_ticks + res.hi_ticks
         if a < 0 or b > TICKS_PER_REV - 1:
-            res.notes.append(f"its travel crosses the servo's 4095->0 wrap point (ticks {a}..{b}). The arm "
-                             f"can't drive across it. Fix: take the horn off, turn the servo to tick 2048 "
-                             f"(the middle), refit the horn with the joint mid-travel, and calibrate again")
+            res.notes.append(f"{WRAP_NOTE} (ticks {a}..{b}). The arm can't drive across it. Fix: "
+                             f"python -m jarvis_arm.tools.joint_calib --fix-wrap")
 
     def run(self) -> list[JointResult]:
         if not self.check_bus():
@@ -234,9 +240,23 @@ def save(results: list[JointResult], cal: Calibrator, path: Path = CALIB_PATH, p
     return path
 
 
+def tick_range(offset_ticks: int, sign: int, min_deg: float, max_deg: float) -> tuple[float, float]:
+    """Raw ticks at the two joint limits (unclipped, low first)."""
+    a = offset_ticks + sign * min_deg / DEG_PER_TICK
+    b = offset_ticks + sign * max_deg / DEG_PER_TICK
+    return min(a, b), max(a, b)
+
+
+def crosses_wrap(offset_ticks: int, sign: int, min_deg: float, max_deg: float) -> bool:
+    lo, hi = tick_range(offset_ticks, sign, min_deg, max_deg)
+    return lo < 0 or hi > TICKS_PER_REV - 1
+
+
 def apply_calibration(cfg: Config, path: Path = CALIB_PATH) -> bool:
     """Overwrite cfg.joints' offset/sign/limits with calib/joints.yaml. False if
-    there is no calibration file (the real arm then must NOT move)."""
+    there is no calibration file (the real arm then must NOT move). Raises
+    CalibrationError if a joint's range crosses the servo's wrap point: the
+    driver can't command across it and readings jump by 360 deg there."""
     if not path.exists():
         return False
     data = yaml.safe_load(path.read_text()) or {}
@@ -248,7 +268,71 @@ def apply_calibration(cfg: Config, path: Path = CALIB_PATH) -> bool:
             raise ValueError(f"{path}: no calibration for joint {j.name}; run joint_calib again")
         joints.append(JointCfg(name=j.name, id=j.id, offset_ticks=int(c["offset_ticks"]), sign=int(c["sign"]),
                                min_deg=float(c["min_deg"]), max_deg=float(c["max_deg"])))
+    bad = [j.name for j in joints if crosses_wrap(j.offset_ticks, j.sign, j.min_deg, j.max_deg)]
+    if bad:
+        raise CalibrationError(f"{', '.join(bad)}: travel crosses the servo's 4095->0 wrap point, so the arm "
+                               f"can't be driven safely. Fix: python -m jarvis_arm.tools.joint_calib --fix-wrap")
     cfg.joints = joints
+    return True
+
+
+# ------------------------------------------------------------------ wrap fix
+def _norm_offset(v: int) -> int:
+    """Into the register's -2047..2047 (offsets are modulo one turn)."""
+    v = (v + MID_TICK) % TICKS_PER_REV - MID_TICK
+    return max(-2047, v)
+
+
+def _shifted(before: int, after: int, shift: int) -> bool:
+    """after == before - shift, modulo one turn, within the tolerance."""
+    return abs(unwrap(after, before - shift)) <= SHIFT_TOL_TICKS
+
+
+def fix_wrap(bus, cfg: Config, path: Path = CALIB_PATH, say: Callable[[str], None] = print) -> bool:
+    """Re-centre every joint whose calibrated range crosses the wrap point, by writing
+    the servo's homing offset (EEPROM) so the middle of its range reads tick 2048, and
+    update calib/joints.yaml to match. Torque off; the arm must not move meanwhile.
+
+    The STS3215 reports position = actual - homing offset (LeRobot relies on this).
+    Each write is checked by reading the position before and after; if the servo
+    turns out to use the other sign, it is rewritten the other way."""
+    data = yaml.safe_load(path.read_text())
+    cal = data.get("joints", {})
+    ids = {j.name: j.id for j in cfg.joints}
+    bus.set_torque(list(ids.values()), False)
+    fixed = []
+    for name, c in cal.items():
+        off, sign, lo_d, hi_d = int(c["offset_ticks"]), int(c["sign"]), float(c["min_deg"]), float(c["max_deg"])
+        if not crosses_wrap(off, sign, lo_d, hi_d):
+            continue
+        lo, hi = tick_range(off, sign, lo_d, hi_d)
+        shift = round((lo + hi) / 2) - MID_TICK      # readings must drop by this much
+        i = ids[name]
+        cur = bus.read_homing_offset(i)
+        before = bus.read_positions([i])[i]
+        ok = False
+        for direction in (1, -1):
+            bus.write_homing_offset(i, _norm_offset(cur + direction * shift))
+            time.sleep(0.05)
+            after = bus.read_positions([i])[i]
+            if _shifted(before, after, shift):
+                ok = True
+                break
+        if not ok:
+            bus.write_homing_offset(i, cur)
+            say(f"  {name}: the reading didn't shift as expected ({before} -> {after}, wanted "
+                f"{(before - shift) % TICKS_PER_REV}); put the old offset back. Was the arm moving?")
+            return False
+        c["offset_ticks"] = off - shift
+        c["notes"] = [n for n in c.get("notes", []) if WRAP_NOTE not in n] + [
+            f"homing offset written {date.today().isoformat()}: range re-centred on tick 2048"]
+        say(f"  {name}: re-centred (readings shifted by {-shift:+d} ticks, now "
+            f"{before} -> {after}; offset_ticks {off} -> {off - shift})")
+        fixed.append(name)
+    if fixed:
+        header = "".join(line + "\n" for line in path.read_text().splitlines() if line.startswith("#"))
+        path.write_text(header + yaml.safe_dump(data, sort_keys=False))
+    say(f"Re-centred: {', '.join(fixed)}." if fixed else "No joint crosses the wrap point: nothing to do.")
     return True
 
 
@@ -343,6 +427,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", help="servo adapter serial port (default: config servo_bus.port)")
     ap.add_argument("--check", action="store_true", help="print live joint angles using calib/joints.yaml")
     ap.add_argument("--no-pictures", action="store_true", help="don't render pose pictures from the sim")
+    ap.add_argument("--fix-wrap", action="store_true",
+                    help="re-centre joints whose range crosses the 4095->0 wrap (writes servo EEPROM)")
     ap.add_argument("--out", type=Path, default=CALIB_PATH)
     a = ap.parse_args(argv)
 
@@ -352,8 +438,20 @@ def main(argv: list[str] | None = None) -> int:
     bus = FeetechServoBus(port, cfg.servo_bus.baudrate)
     bus.open()
     try:
+        if a.fix_wrap:
+            if not a.out.exists():
+                print(f"No {a.out} yet: run without --fix-wrap first.")
+                return 1
+            input("Torque goes OFF: rest the arm on its stops (folded) so it can't move, "
+                  "then press Enter. ")
+            return 0 if fix_wrap(bus, cfg, a.out) else 1
         if a.check:
-            if not apply_calibration(cfg, a.out):
+            try:
+                have_cal = apply_calibration(cfg, a.out)
+            except CalibrationError as e:
+                print(f"{e}\nRun --fix-wrap first; angles near the wrap point would read 360 deg off.")
+                return 1
+            if not have_cal:
                 print(f"No {a.out} yet: run without --check first.")
                 return 1
             live_check(bus, cfg)

@@ -19,6 +19,7 @@ TICK_MAX = TICKS_PER_REV - 1
 
 # STS3215 control table (SMS/STS series, protocol end 0)
 ADDR_ID = 5
+ADDR_HOMING_OFFSET = 31     # EEPROM, 2B sign-magnitude (bit 11): shifts the position readings
 ADDR_TORQUE_ENABLE = 40
 ADDR_ACCEL = 41
 ADDR_GOAL_POSITION = 42      # 2B pos, 2B time, 2B speed  -> 6 bytes from 42
@@ -119,6 +120,24 @@ class FeetechServoBus:
         data, comm, err = self._pkt.readTxRx(self._port, i, ADDR_PRESENT_POSITION, 8)
         self._check(comm, err, f"read id={i}")
         return data
+
+    # ---- EEPROM: homing offset (used only by joint_calib --fix-wrap) ----
+    def read_homing_offset(self, i: int) -> int:
+        raw, comm, err = self._pkt.read2ByteTxRx(self._port, i, ADDR_HOMING_OFFSET)
+        self._check(comm, err, f"read homing offset id={i}")
+        return _decode_signed(raw, 11)
+
+    def write_homing_offset(self, i: int, value: int) -> None:
+        """Persistent (EEPROM). Unlocks, writes, locks again. Torque should be off."""
+        if not -2047 <= value <= 2047:
+            raise ValueError(f"homing offset {value} outside -2047..2047")
+        raw = (1 << 11) | -value if value < 0 else value
+        for addr, val, size in ((ADDR_LOCK, 0, 1), (ADDR_HOMING_OFFSET, raw, 2), (ADDR_LOCK, 1, 1)):
+            if size == 1:
+                comm, err = self._pkt.write1ByteTxRx(self._port, i, addr, val)
+            else:
+                comm, err = self._pkt.write2ByteTxRx(self._port, i, addr, val)
+            self._check(comm, err, f"write homing offset id={i} (addr {addr})")
 
     def read_positions(self, ids: Iterable[int]) -> dict[int, int]:
         out = {}

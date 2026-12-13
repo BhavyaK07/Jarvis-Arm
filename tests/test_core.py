@@ -127,3 +127,19 @@ def test_scene_merges_renamed_object_but_not_neighbours():
     bowl = s.observe("blue bowl", 0.25, -0.10, 1.0)
     cup = s.observe("red cup", 0.25, -0.10, 1.0)        # cup placed in the bowl
     assert cup.id != bowl.id
+
+
+def test_torque_on_does_not_jump_to_a_stale_goal(cfg):
+    # A real STS3215 keeps its last goal while torque is off (e.g. after joint_calib,
+    # where the arm is moved by hand). Enabling torque must not drive back to it.
+    from jarvis_arm.arm.controller import ArmController
+    from jarvis_arm.drivers.mocks import MockServoBus
+    bus = MockServoBus([j.id for j in cfg.joints])
+    bus.sync_write_goals({j.id: 1000 for j in cfg.joints}, speed=0)   # old goal, torque off
+    c = ArmController(bus, cfg)
+    c.start()
+    try:
+        time.sleep(0.1)
+        assert all(p == 2048 for p in bus.read_positions([j.id for j in cfg.joints]).values())
+    finally:
+        c.shutdown()

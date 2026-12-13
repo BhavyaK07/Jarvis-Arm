@@ -59,7 +59,12 @@ class ArmController:
         missing = [j.name for j in self.cfg.joints if not self.bus.ping(j.id)]
         if missing:
             raise RuntimeError(f"servos not responding: {missing}")
-        self._update_positions(self.bus.read_positions(self.jm.ids))
+        present = self.bus.read_positions(self.jm.ids)
+        self._update_positions(present)
+        # Goal = where it is NOW, then torque on. A real STS3215 drives to whatever its
+        # goal register still holds (the last goal from any earlier program), so
+        # enabling torque first can snap the arm across the room at full speed.
+        self.bus.sync_write_goals(present, speed=0)
         self.bus.set_torque(self.jm.ids, True)
         self._last_tick = time.monotonic()
         self._thread = threading.Thread(target=self._run, name="bus-owner", daemon=True)
@@ -282,8 +287,8 @@ class ArmController:
             except queue.Empty:
                 break
         present = self.bus.read_positions(self.jm.ids)
+        self.bus.sync_write_goals(present, speed=0)   # goal first: see start()
         self.bus.set_torque(self.jm.ids, True)
-        self.bus.sync_write_goals(present, speed=0)
         self._update_positions(present)
 
     def _read_telemetry(self) -> None:
