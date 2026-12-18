@@ -226,3 +226,40 @@ def test_fix_wrap_restores_the_offset_if_the_reading_is_wrong(cfg, tmp_path):
     out = []
     assert not jc.fix_wrap(bus, cfg, path, say=out.append)
     assert all(v == 0 for v in bus.ofs.values()) and path.read_text() == USER_CAL
+
+
+def test_fix_wrap_saves_each_joint_and_survives_a_bus_error(cfg, tmp_path):
+    # Real run 2026-12-17: shoulder_pan was re-centred, then shoulder_lift's EEPROM write lost its
+    # reply and the tool crashed before saving: the servo and calib/joints.yaml disagreed.
+    path = tmp_path / "joints.yaml"
+    path.write_text(USER_CAL)
+    old = load_config()
+    raw = jc.yaml.safe_load(USER_CAL)["joints"]
+    old.joints = [j.model_copy(update={k: raw[j.name][k] for k in ("offset_ticks", "sign", "min_deg", "max_deg")})
+                  for j in old.joints]
+    bus = OffsetBus({j.id: j.offset_ticks % 4096 for j in old.joints})
+    second = old.joints[1].id
+    real_write, fails = bus.write_homing_offset, {"left": 1}
+
+    def flaky(i, v):
+        if i == second and fails["left"]:
+            fails["left"] -= 1
+            raise jc.ServoBusError("write homing offset id=2 (addr 31): There is no status packet!")
+        real_write(i, v)
+
+    bus.write_homing_offset = flaky
+    out = []
+    assert not jc.fix_wrap(bus, cfg, path, say=out.append)
+    assert bus.ofs[second] == 0, "the failed joint keeps its old offset"
+    first = jc.yaml.safe_load(path.read_text())["joints"]["shoulder_pan"]
+    assert first["offset_ticks"] != raw["shoulder_pan"]["offset_ticks"], "the done joint was saved"
+    assert any("Re-run --fix-wrap" in line for line in out)
+
+    # Re-running finishes the rest; the angles still match the arm.
+    assert jc.fix_wrap(bus, cfg, path, say=out.append), out
+    new = load_config()
+    assert jc.apply_calibration(new, path)
+    jm = JointMap(new.joints)
+    read = bus.read_positions([j.id for j in new.joints])
+    for j in new.joints:
+        assert abs(jm.ticks_to_deg(j.name, read[j.id])) < 0.2, j.name

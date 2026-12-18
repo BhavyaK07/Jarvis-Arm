@@ -11,6 +11,9 @@ Bring it up with tools/ scripts one servo at a time before trusting it.
 """
 from __future__ import annotations
 
+import glob
+import os
+import time
 from dataclasses import dataclass
 from typing import Iterable, Protocol
 
@@ -55,6 +58,20 @@ def _decode_signed(raw: int, sign_bit: int) -> int:
     return -mag if raw & (1 << sign_bit) else mag
 
 
+EEPROM_TRIES = 3
+EEPROM_SETTLE_S = 0.03      # an EEPROM write keeps the servo busy for a few ms
+ADAPTER_GLOBS = ("/dev/cu.usbmodem*", "/dev/ttyACM*", "/dev/ttyUSB*")
+
+
+def resolve_port(port: str) -> str:
+    """`port` if it exists; otherwise the one USB serial adapter plugged in (the config default is
+    the Pi's /dev/ttyACM0, which doesn't exist on a Mac). Several or none: `port` unchanged."""
+    if os.path.exists(port):
+        return port
+    found = sorted({p for g in ADAPTER_GLOBS for p in glob.glob(g)})
+    return found[0] if len(found) == 1 else port
+
+
 class FeetechServoBus:
     """Real bus via Waveshare Bus Servo Adapter (A). UNTESTED ON HARDWARE."""
 
@@ -70,6 +87,10 @@ class FeetechServoBus:
         except ImportError as e:
             raise ServoBusError("feetech-servo-sdk not installed: pip install -e '.[hw]'") from e
         self._scs = scs
+        port = resolve_port(self.port_name)
+        if port != self.port_name:
+            print(f"{self.port_name} not found; using the adapter at {port}")
+            self.port_name = port
         self._port = scs.PortHandler(self.port_name)
         self._pkt = scs.PacketHandler(0)  # STS = protocol end 0
         try:  # the SDK raises pyserial's SerialException for a missing/busy port instead of returning False
@@ -132,12 +153,24 @@ class FeetechServoBus:
         if not -2047 <= value <= 2047:
             raise ValueError(f"homing offset {value} outside -2047..2047")
         raw = (1 << 11) | -value if value < 0 else value
+        # An EEPROM write can drop its status packet even though it took effect (seen on a real
+        # STS3215), so each step is retried and judged by reading the register back.
         for addr, val, size in ((ADDR_LOCK, 0, 1), (ADDR_HOMING_OFFSET, raw, 2), (ADDR_LOCK, 1, 1)):
-            if size == 1:
-                comm, err = self._pkt.write1ByteTxRx(self._port, i, addr, val)
+            last = ""
+            for _ in range(EEPROM_TRIES):
+                if size == 1:
+                    comm, err = self._pkt.write1ByteTxRx(self._port, i, addr, val)
+                else:
+                    comm, err = self._pkt.write2ByteTxRx(self._port, i, addr, val)
+                time.sleep(EEPROM_SETTLE_S)
+                read = self._pkt.read1ByteTxRx if size == 1 else self._pkt.read2ByteTxRx
+                got, rcomm, rerr = read(self._port, i, addr)
+                if rcomm == self._scs.COMM_SUCCESS and not rerr and got == val:
+                    break
+                last = (self._pkt.getTxRxResult(comm) if comm != self._scs.COMM_SUCCESS
+                        else f"read back {got}, wanted {val}")
             else:
-                comm, err = self._pkt.write2ByteTxRx(self._port, i, addr, val)
-            self._check(comm, err, f"write homing offset id={i} (addr {addr})")
+                raise ServoBusError(f"write homing offset id={i} (addr {addr}): {last}")
 
     def read_positions(self, ids: Iterable[int]) -> dict[int, int]:
         out = {}

@@ -37,7 +37,7 @@ from typing import Callable
 import yaml
 
 from ..config import Config, JointCfg, load_config
-from ..drivers.servo_bus import TICKS_PER_REV, ServoBus
+from ..drivers.servo_bus import TICKS_PER_REV, ServoBus, ServoBusError
 
 DEG_PER_TICK = 360.0 / TICKS_PER_REV
 CALIB_PATH = Path(__file__).resolve().parents[2] / "calib" / "joints.yaml"
@@ -311,27 +311,36 @@ def fix_wrap(bus, cfg: Config, path: Path = CALIB_PATH, say: Callable[[str], Non
         cur = bus.read_homing_offset(i)
         before = bus.read_positions([i])[i]
         ok = False
-        for direction in (1, -1):
-            bus.write_homing_offset(i, _norm_offset(cur + direction * shift))
-            time.sleep(0.05)
-            after = bus.read_positions([i])[i]
-            if _shifted(before, after, shift):
-                ok = True
-                break
+        try:
+            for direction in (1, -1):
+                bus.write_homing_offset(i, _norm_offset(cur + direction * shift))
+                time.sleep(0.05)
+                after = bus.read_positions([i])[i]
+                if _shifted(before, after, shift):
+                    ok = True
+                    break
+        except ServoBusError as e:
+            say(f"  {name}: {e}")
+            after = None
         if not ok:
-            bus.write_homing_offset(i, cur)
-            say(f"  {name}: the reading didn't shift as expected ({before} -> {after}, wanted "
-                f"{(before - shift) % TICKS_PER_REV}); put the old offset back. Was the arm moving?")
+            try:
+                bus.write_homing_offset(i, cur)
+                say(f"  {name}: not changed (offset back to {cur}). The reading went {before} -> {after}, "
+                    f"wanted {(before - shift) % TICKS_PER_REV}. Was the arm moving? Re-run --fix-wrap: "
+                    f"joints already done are saved and skipped.")
+            except ServoBusError as e:
+                say(f"  {name}: couldn't put the old offset ({cur}) back either: {e}\n"
+                    f"  STOP: don't drive the arm. Send this output; calib/joints.yaml is NOT valid for {name}.")
             return False
         c["offset_ticks"] = off - shift
         c["notes"] = [n for n in c.get("notes", []) if WRAP_NOTE not in n] + [
             f"homing offset written {date.today().isoformat()}: range re-centred on tick 2048"]
-        say(f"  {name}: re-centred (readings shifted by {-shift:+d} ticks, now "
-            f"{before} -> {after}; offset_ticks {off} -> {off - shift})")
-        fixed.append(name)
-    if fixed:
+        # Save after EVERY joint: the servo's EEPROM now disagrees with the old file.
         header = "".join(line + "\n" for line in path.read_text().splitlines() if line.startswith("#"))
         path.write_text(header + yaml.safe_dump(data, sort_keys=False))
+        say(f"  {name}: re-centred (readings shifted by {-shift:+d} ticks, now "
+            f"{before} -> {after}; offset_ticks {off} -> {off - shift}) - saved")
+        fixed.append(name)
     say(f"Re-centred: {', '.join(fixed)}." if fixed else "No joint crosses the wrap point: nothing to do.")
     return True
 

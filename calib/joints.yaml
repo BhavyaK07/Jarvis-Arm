@@ -5,13 +5,12 @@ calibrated: '2026-12-17'
 port: /dev/cu.usbmodem5C931498341
 joints:
   shoulder_pan:
-    offset_ticks: 542
+    offset_ticks: 2007
     sign: -1
     min_deg: -110.0
     max_deg: 102.8
     notes:
-    - 'its travel crosses the servo''s 4095->0 wrap point (ticks -662..1913). The
-      arm can''t drive across it. Fix: python -m jarvis_arm.tools.joint_calib --fix-wrap'
+    - 'homing offset written 2026-12-17: range re-centred on tick 2048'
   shoulder_lift:
     offset_ticks: 325
     sign: 1
