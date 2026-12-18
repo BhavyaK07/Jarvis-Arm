@@ -199,7 +199,7 @@ class Calibrator:
         a, b = res.ref_ticks + res.lo_ticks, res.ref_ticks + res.hi_ticks
         if a < 0 or b > TICKS_PER_REV - 1:
             res.notes.append(f"{WRAP_NOTE} (ticks {a}..{b}). The arm can't drive across it. Fix: "
-                             f"python -m jarvis_arm.tools.joint_calib --fix-wrap")
+                             f"python -m jarvis_arm.tools.joint_calib --fix-wrap --port <your port>")
 
     def run(self) -> list[JointResult]:
         if not self.check_bus():
@@ -271,7 +271,7 @@ def apply_calibration(cfg: Config, path: Path = CALIB_PATH) -> bool:
     bad = [j.name for j in joints if crosses_wrap(j.offset_ticks, j.sign, j.min_deg, j.max_deg)]
     if bad:
         raise CalibrationError(f"{', '.join(bad)}: travel crosses the servo's 4095->0 wrap point, so the arm "
-                               f"can't be driven safely. Fix: python -m jarvis_arm.tools.joint_calib --fix-wrap")
+                               f"can't be driven safely. Fix: python -m jarvis_arm.tools.joint_calib --fix-wrap --port <your port>")
     cfg.joints = joints
     return True
 
@@ -432,11 +432,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, default=CALIB_PATH)
     a = ap.parse_args(argv)
 
-    from ..drivers.servo_bus import FeetechServoBus
+    from ..drivers.servo_bus import FeetechServoBus, ServoBusError
     cfg = load_config()
     port = a.port or cfg.servo_bus.port
     bus = FeetechServoBus(port, cfg.servo_bus.baudrate)
-    bus.open()
+    try:
+        bus.open()
+    except ServoBusError as e:
+        hint = "" if a.port else " (no --port given, so this is the config default; on a Mac use --port /dev/cu.usbmodem...)"
+        print(f"Can't open the servo adapter at {port}{hint}: {e}")
+        return 1
     try:
         if a.fix_wrap:
             if not a.out.exists():

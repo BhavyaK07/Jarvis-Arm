@@ -19,12 +19,12 @@ frame, which is also its print orientation (print as oriented, tree supports, 40
 infill like the original).
 
 ASSUMED (no hardware yet), all parameters below:
-  - camera hole spacing 27 x 27 mm, M2 (the official mount's pattern, made for the
-    recommended Innomaker 32x32 module). Change CAM_HOLE_SPACING and re-run: the
-    old holes are filled and new ones drilled around the same centre.
-  - ToF board 12.7 x 17.8 x 1.6 mm (Pololu VL53L1X carrier #3415 size), slid into
-    side rails from the open -y end; header/wires exit there. Window covers the middle
-    of the board because the chip position is not known yet.
+  - camera hole spacing: MEASURED 28 x 28 mm (ruler, left edge to left edge), M2;
+    the official mount has 27. The old holes are filled and new slotted ones drilled
+    around the same centre. Change CAM_HOLE_SPACING and re-run if it doesn't fit.
+  - ToF board: the user's "VL53L0/1XV2" breakout (25 x 10.7 mm, ears with 3 mm holes
+    20 mm apart; sizes from the seller's drawing), screwed UNDER a plate, sensor down,
+    with a wire groove under its pad row. Solder wires straight to the pads, no header.
 """
 from __future__ import annotations
 
@@ -49,27 +49,40 @@ MOUNT_QUAT = (0.4997981226682881, -0.5001999599912927, 0.4998017973423795, -0.50
 MOUNT_POS = (-15.0, 24.0, -31.5)
 
 # ---- camera (mount STEP frame) -------------------------------------------------
-CAM_HOLE_SPACING = 27.0                 # ASSUMED: official mount's pattern. VERIFY on your module.
+CAM_HOLE_SPACING = 28.0                 # MEASURED 2026-12-13 with a ruler (official mount: 27). 32x32 board.
+CAM_HOLE_SLOT = 0.8                     # holes stretched this much, outward from the pattern's centre:
+                                        # forgives a +-0.4 mm error in the ruler measurement
 CAM_HOLE_D = 2.0                        # M2 self-tapping into plastic
 _CAM_HOLES_ORIG = ((-59.8, -28.6, 4.0), (-59.8, -28.6, 31.0), (-35.3, -40.0, 4.0), (-35.3, -40.0, 31.0))
 _CAM_AXIS = np.array([-0.42, -0.91, 0.0]) / np.linalg.norm([-0.42, -0.91, 0.0])  # hole axis
 _CAM_HOLE_LEN = 8.0
 
 # ---- ToF (gripper frame, mm) ---------------------------------------------------
-TOF_BOARD = (12.7, 17.8, 1.6)           # x, y, thickness. ASSUMED Pololu #3415 size. VERIFY.
-TOF_CLEAR = 0.3                         # slide fit around the board
+# Board: the common "VL53L0/1XV2" breakout (user's photo, 2026-12-13): 16 x 10.7 mm body with
+# two round ears, 25 mm overall, two 3 mm holes 20 mm apart on the long centre line, 6 pads in
+# a row along one long edge (VIN GND SCL SDA GPIO1 XSHUT), sensor ~3.7 mm in from the OTHER
+# long edge, centred lengthwise. It hangs UNDER the plate, sensor down, long axis along y,
+# held by two M2 screws through its ears; its pad edge faces +x, and a groove in the plate's
+# underside gives the soldered wires room and leads them to the leg.
+TOF_BOARD_W = 10.7                      # across (x)
+TOF_BOARD_L = 25.0                      # along (y), ears included
+TOF_BOARD_T = 1.6
+TOF_HOLE_PITCH = 20.0                   # ear holes, on the board's centre line
+TOF_SENSOR_IN = 3.7                     # sensor centre from the long edge without pads
+TOF_CHIP_H = 1.0                        # sensor face below the board's front
 TOF_CENTER_XY = (-2.0, 0.0)             # beam position; Fin-Ray grasps sit near x = 0..4
 SERVO_FACE_Z = -35.8                    # gripper servo's face toward the fingers
-PLATE_TOP_Z = -40.0                     # board rests here; rails clear a ridge under the jaw base (z -36.9)
+PLATE_TOP_Z = -37.4                     # 0.5 mm under a ridge under the jaw base (z -36.9)
 PLATE_T = 2.4
-RAIL_W = 1.2                            # side rails along y
-RAIL_LIP = 0.8                          # rails overhang the board edge by this much
-POCKET_DEPTH = 1.6                      # components face down into this pocket
-WINDOW = (5.0, 10.0)                    # sensor window (x, y): chip position not known yet
+PLATE_MARGIN = 1.5                      # plate beyond the board all round
+SCREW_PILOT_D = 1.7                     # M2 self-tapping into PLA
+GROOVE_W, GROOVE_D = 3.5, 1.2           # wire groove under the pad row
 LEG_T = 2.5                             # leg thickness (along y)
 LEG_Y0 = 24.5                           # leg inner face: 0.8 mm outside the jaw base (y = 23.7)
 LEG_TOP_Z = -27.5                       # overlaps the mount's lowest edge (z = -28) to fuse
-TOF_IN_GRIPPER_MM = (TOF_CENTER_XY[0], TOF_CENTER_XY[1], PLATE_TOP_Z - PLATE_T)
+_BOARD_CX = TOF_CENTER_XY[0] + (TOF_BOARD_W / 2 - TOF_SENSOR_IN)    # board centre x (pads at +x)
+_BOARD_FRONT_Z = PLATE_TOP_Z - PLATE_T - TOF_BOARD_T
+TOF_IN_GRIPPER_MM = (TOF_CENTER_XY[0], TOF_CENTER_XY[1], round(_BOARD_FRONT_Z - TOF_CHIP_H, 1))
 
 
 def _rot(q) -> np.ndarray:
@@ -94,29 +107,21 @@ def _box(x0, x1, y0, y1, z0, z1) -> cq.Workplane:
 
 
 def tof_arm() -> cq.Workplane:
-    """The leg + plate + rails, in the gripper frame."""
-    bx, by, bt = TOF_BOARD
-    cx, cy = TOF_CENTER_XY
-    px0, px1 = cx - bx / 2 - TOF_CLEAR - RAIL_W, cx + bx / 2 + TOF_CLEAR + RAIL_W
-    py0 = cy - by / 2 - TOF_CLEAR                    # open end (wires exit here)
-    z_plate0 = PLATE_TOP_Z - PLATE_T
-    plate = _box(px0, px1, py0, LEG_Y0 + LEG_T, z_plate0, PLATE_TOP_Z)
-    leg = _box(px0, px1, LEG_Y0, LEG_Y0 + LEG_T, z_plate0, LEG_TOP_Z)
-    # rails: up the sides of the board, with a lip over its edges
-    rail_top = PLATE_TOP_Z + bt + TOF_CLEAR
-    rails = (_box(px0, px0 + RAIL_W, py0, LEG_Y0, PLATE_TOP_Z, rail_top + 0.8)
-             .union(_box(px1 - RAIL_W, px1, py0, LEG_Y0, PLATE_TOP_Z, rail_top + 0.8))
-             .union(_box(px0, px0 + RAIL_W + RAIL_LIP, py0, LEG_Y0, rail_top, rail_top + 0.8))
-             .union(_box(px1 - RAIL_W - RAIL_LIP, px1, py0, LEG_Y0, rail_top, rail_top + 0.8)))
-    arm = plate.union(leg).union(rails)
-    # stop for the board's far end, so it seats over the window
-    stop_y = cy + by / 2 + TOF_CLEAR
-    arm = arm.union(_box(px0, px1, stop_y, LEG_Y0, PLATE_TOP_Z, PLATE_TOP_Z + 1.0))
-    # component pocket (board rests on a 1 mm ledge all round) and the sensor window
-    arm = arm.cut(_box(cx - bx / 2 + 1, cx + bx / 2 - 1, cy - by / 2 + 1, cy + by / 2 - 1,
-                       PLATE_TOP_Z - POCKET_DEPTH, PLATE_TOP_Z + 0.1))
-    arm = arm.cut(_box(cx - WINDOW[0] / 2, cx + WINDOW[0] / 2, cy - WINDOW[1] / 2, cy + WINDOW[1] / 2,
-                       z_plate0 - 0.1, PLATE_TOP_Z))
+    """The leg + plate the ToF board screws under, in the gripper frame."""
+    cx, cy = _BOARD_CX, TOF_CENTER_XY[1]
+    w, l = TOF_BOARD_W, TOF_BOARD_L
+    x0, x1 = cx - w / 2 - PLATE_MARGIN, cx + w / 2 + PLATE_MARGIN
+    z0 = PLATE_TOP_Z - PLATE_T
+    plate = _box(x0, x1, cy - l / 2 - PLATE_MARGIN, LEG_Y0 + LEG_T, z0, PLATE_TOP_Z)
+    leg = _box(x0, x1, LEG_Y0, LEG_Y0 + LEG_T, z0, LEG_TOP_Z)
+    arm = plate.union(leg)
+    for sy in (-1, 1):                       # screw pilots through the ear holes
+        hole = (cq.Workplane("XY").circle(SCREW_PILOT_D / 2).extrude(PLATE_T + 0.2)
+                .translate((cx, cy + sy * TOF_HOLE_PITCH / 2, z0 - 0.1)))
+        arm = arm.cut(hole)
+    # wire groove under the pad row (+x edge), running out to the leg
+    gx1 = cx + w / 2 + 0.3
+    arm = arm.cut(_box(gx1 - GROOVE_W, gx1, cy - 8.0, LEG_Y0, z0 - 0.1, z0 + GROOVE_D))
     return arm
 
 
@@ -130,7 +135,7 @@ def _mount() -> cq.Workplane:
 
 def _rehole(m: cq.Workplane) -> cq.Workplane:
     """Fill the camera holes and drill them again at CAM_HOLE_SPACING (same centre)."""
-    if abs(CAM_HOLE_SPACING - 27.0) < 1e-6:
+    if abs(CAM_HOLE_SPACING - 27.0) < 1e-6 and CAM_HOLE_SLOT == 0:
         return m
     pts = np.array(_CAM_HOLES_ORIG)
     centre = pts.mean(axis=0)
@@ -146,7 +151,9 @@ def _rehole(m: cq.Workplane) -> cq.Workplane:
     s = CAM_HOLE_SPACING / 2
     for a in (-1, 1):
         for b in (-1, 1):
-            m = m.cut(cyl(centre + a * s * u + b * s * v, CAM_HOLE_D))
+            radial = (a * u + b * v) / np.sqrt(2)              # from the pattern centre out to this hole
+            for t in np.linspace(-CAM_HOLE_SLOT / 2, CAM_HOLE_SLOT / 2, 5):
+                m = m.cut(cyl(centre + a * s * u + b * s * v + t * radial, CAM_HOLE_D))
     return m
 
 
