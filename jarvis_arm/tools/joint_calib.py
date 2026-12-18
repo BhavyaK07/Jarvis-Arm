@@ -483,6 +483,8 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         try:
             bus.set_torque([j.id for j in cfg.joints], False)
+        except ServoBusError as e:   # don't hide the real error; torque was already off for these tools
+            print(f"(couldn't confirm torque off at exit: {e})")
         finally:
             bus.close()
 

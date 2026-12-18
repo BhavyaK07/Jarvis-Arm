@@ -59,7 +59,8 @@ def _decode_signed(raw: int, sign_bit: int) -> int:
 
 
 EEPROM_TRIES = 3
-EEPROM_SETTLE_S = 0.03      # an EEPROM write keeps the servo busy for a few ms
+EEPROM_SETTLE_S = 0.1       # an EEPROM write keeps the servo busy; its late reply must not be
+                            # read as the answer to the next command (seen on a real STS3215)
 ADAPTER_GLOBS = ("/dev/cu.usbmodem*", "/dev/ttyACM*", "/dev/ttyUSB*")
 
 
@@ -102,6 +103,14 @@ class FeetechServoBus:
             raise
         except Exception as e:
             raise ServoBusError(f"cannot open {self.port_name}: {e}") from e
+
+    def _flush(self, wait_s: float = 0.0) -> None:
+        """Wait, then drop any bytes still in the input buffer (late or stray status packets)."""
+        if wait_s:
+            time.sleep(wait_s)
+        ser = getattr(self._port, "ser", None)
+        if ser is not None:
+            ser.reset_input_buffer()
 
     def close(self) -> None:
         if self._port is not None:
@@ -153,21 +162,27 @@ class FeetechServoBus:
         if not -2047 <= value <= 2047:
             raise ValueError(f"homing offset {value} outside -2047..2047")
         raw = (1 << 11) | -value if value < 0 else value
-        # An EEPROM write can drop its status packet even though it took effect (seen on a real
-        # STS3215), so each step is retried and judged by reading the register back.
+        # A real STS3215 answers an EEPROM write late: its status packet then lands as the reply to the
+        # NEXT command (lost / garbled replies, even an IndexError inside the SDK). So: send without
+        # waiting for the reply, let the servo finish, drop whatever arrived, and judge by reading back.
         for addr, val, size in ((ADDR_LOCK, 0, 1), (ADDR_HOMING_OFFSET, raw, 2), (ADDR_LOCK, 1, 1)):
             last = ""
             for _ in range(EEPROM_TRIES):
+                self._flush()
                 if size == 1:
-                    comm, err = self._pkt.write1ByteTxRx(self._port, i, addr, val)
+                    self._pkt.write1ByteTxOnly(self._port, i, addr, val)
                 else:
-                    comm, err = self._pkt.write2ByteTxRx(self._port, i, addr, val)
-                time.sleep(EEPROM_SETTLE_S)
+                    self._pkt.write2ByteTxOnly(self._port, i, addr, val)
+                self._flush(EEPROM_SETTLE_S)
                 read = self._pkt.read1ByteTxRx if size == 1 else self._pkt.read2ByteTxRx
-                got, rcomm, rerr = read(self._port, i, addr)
+                try:
+                    got, rcomm, rerr = read(self._port, i, addr)
+                except Exception as e:          # the SDK indexes a short reply without checking
+                    last = f"garbled reply ({e!r})"
+                    continue
                 if rcomm == self._scs.COMM_SUCCESS and not rerr and got == val:
                     break
-                last = (self._pkt.getTxRxResult(comm) if comm != self._scs.COMM_SUCCESS
+                last = (self._pkt.getTxRxResult(rcomm) if rcomm != self._scs.COMM_SUCCESS
                         else f"read back {got}, wanted {val}")
             else:
                 raise ServoBusError(f"write homing offset id={i} (addr {addr}): {last}")
