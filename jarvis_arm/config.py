@@ -103,6 +103,7 @@ class ServoBusCfg(BaseModel):
     max_load_pct: float = 80
     overload_hold_s: float = 0.6     # load must stay above max_load_pct this long to halt
     max_temp_c: float = 60
+    overtemp_hold_s: float = 1.0     # temperature must stay above max_temp_c this long (glitch filter)
     default_speed_dps: float = 60
 
 

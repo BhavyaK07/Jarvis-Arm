@@ -33,13 +33,10 @@ joints:
     notes:
     - 'homing offset written 2026-12-17: range re-centred on tick 2048'
   wrist_roll:
-    offset_ticks: 2076
+    offset_ticks: 2045
     sign: -1
     min_deg: -157.0
     max_deg: 162.0
-    notes:
-    - 'travel covers almost a full turn: readings may be ambiguous'
-    - 'homing offset written 2026-12-17: range re-centred on tick 2048'
   gripper:
     offset_ticks: 1519
     sign: 1

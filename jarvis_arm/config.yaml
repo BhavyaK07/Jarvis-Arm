@@ -85,6 +85,7 @@ servo_bus:
   max_load_pct: 80           # sustained load above this -> halt
   overload_hold_s: 0.6       # ...for this long (accel spikes hit 100% briefly; found in sim)
   max_temp_c: 60
+  overtemp_hold_s: 1.0       # ...for this long (one corrupted reply read 75 C on the real arm)
   default_speed_dps: 60      # deg/s
 
 # SO-101 joint map. offset_ticks = raw tick at joint angle 0; sign = +1/-1.

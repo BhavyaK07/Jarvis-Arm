@@ -12,6 +12,7 @@ Bring it up with tools/ scripts one servo at a time before trusting it.
 from __future__ import annotations
 
 import glob
+import logging
 import os
 import time
 from dataclasses import dataclass
@@ -52,12 +53,17 @@ class ServoBus(Protocol):
     def read_telemetry(self, ids: Iterable[int]) -> dict[int, ServoTelemetry]: ...
 
 
+log = logging.getLogger(__name__)
+
+
 def _decode_signed(raw: int, sign_bit: int) -> int:
     """Feetech uses sign-magnitude encoding for speed/load."""
     mag = raw & ((1 << sign_bit) - 1)
     return -mag if raw & (1 << sign_bit) else mag
 
 
+TEMP_JUMP_C = 10            # between two telemetry reads (0.2 s apart): not a real temperature change
+TEMP_CONFIRM_READS = 5      # a new temperature level must hold this many reads in a row
 EEPROM_TRIES = 3
 EEPROM_SETTLE_S = 0.1       # an EEPROM write keeps the servo busy; its late reply must not be
                             # read as the answer to the next command (seen on a real STS3215)
@@ -81,6 +87,9 @@ class FeetechServoBus:
         self.baudrate = baudrate
         self._port = None
         self._pkt = None
+        self._last_temp: dict[int, int] = {}
+        self._temp_pending: dict[int, tuple[int, int]] = {}
+        self.temp_glitches: dict[int, int] = {}      # per servo, for diagnostics
 
     def open(self) -> None:
         try:
@@ -147,9 +156,50 @@ class FeetechServoBus:
             raise ServoBusError(f"sync write: {self._pkt.getTxRxResult(comm)}")
 
     def _read_block(self, i: int) -> list[int]:
-        data, comm, err = self._pkt.readTxRx(self._port, i, ADDR_PRESENT_POSITION, 8)
-        self._check(comm, err, f"read id={i}")
-        return data
+        """Position..temperature (8 bytes). A reply of the wrong length or with an impossible
+        voltage is read again once. The temperature is filtered (see _filter_temp)."""
+        data: list[int] = []
+        why = ""
+        for attempt in range(2):
+            self._flush()                      # a late reply left in the buffer would be taken as this one
+            try:
+                data, comm, err = self._pkt.readTxRx(self._port, i, ADDR_PRESENT_POSITION, 8)
+            except Exception as e:             # the SDK indexes a short reply without checking
+                raise ServoBusError(f"read id={i}: garbled reply ({e!r})") from e
+            self._check(comm, err, f"read id={i}")   # includes the servo's own overheat flag
+            if len(data) != 8:
+                why = f"{len(data)} bytes"
+            elif not 40 <= data[6] <= 160:     # 4..16 V
+                why = f"voltage {data[6] / 10:.1f} V"
+            else:
+                data = list(data)
+                data[7] = self._filter_temp(i, data[7])
+                return data
+            log.warning("servo %d: implausible reply (%s) raw=%s, attempt %d", i, why, data, attempt + 1)
+        raise ServoBusError(f"read id={i}: implausible reply twice ({why})")
+
+    def _filter_temp(self, i: int, t: int) -> int:
+        """The STS3215 sometimes REPORTS a wrong temperature in a valid packet (real arm 2026-12-17:
+        32 -> 44 -> 105 -> 105 C within a second, at rest too; the servo's own 70 C cutoff did not
+        trip). Real heating is slow, so a jump of more than TEMP_JUMP_C is ignored (the last good
+        value is kept) unless the new level holds for TEMP_CONFIRM_READS reads in a row."""
+        last = self._last_temp.get(i)
+        if last is None or abs(t - last) <= TEMP_JUMP_C:
+            self._last_temp[i] = t
+            self._temp_pending.pop(i, None)
+            return t
+        level, n = self._temp_pending.get(i, (t, 0))
+        n = n + 1 if abs(t - level) <= TEMP_JUMP_C else 1
+        self._temp_pending[i] = (t, n)
+        if n >= TEMP_CONFIRM_READS:
+            self._last_temp[i] = t
+            self._temp_pending.pop(i, None)
+            log.warning("servo %d: temperature now %d C (was %d C), held for %d reads", i, t, last, n)
+            return t
+        self.temp_glitches[i] = self.temp_glitches.get(i, 0) + 1
+        if self.temp_glitches[i] == 1:
+            log.warning("servo %d reported %d C (was %d C): ignoring one-off temperature jumps", i, t, last)
+        return last
 
     # ---- EEPROM: homing offset (used only by joint_calib --fix-wrap) ----
     def read_homing_offset(self, i: int) -> int:
@@ -190,7 +240,11 @@ class FeetechServoBus:
     def read_positions(self, ids: Iterable[int]) -> dict[int, int]:
         out = {}
         for i in ids:
-            pos, comm, err = self._pkt.read2ByteTxRx(self._port, i, ADDR_PRESENT_POSITION)
+            self._flush()
+            try:
+                pos, comm, err = self._pkt.read2ByteTxRx(self._port, i, ADDR_PRESENT_POSITION)
+            except Exception as e:             # the SDK indexes a short reply without checking
+                raise ServoBusError(f"read pos id={i}: garbled reply ({e!r})") from e
             self._check(comm, err, f"read pos id={i}")
             out[i] = pos
         return out

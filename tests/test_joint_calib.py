@@ -60,10 +60,12 @@ class Arm:
                 if poll():
                     break
             return
-        for target in (lo, hi, self.rest[name]):         # sweep both end stops, then back
-            self.pose[name] = target
-            self.apply()
-            poll()
+        for target in (lo, hi, self.rest[name]):         # sweep both end stops, then back, smoothly
+            while self.pose[name] != target:
+                step = max(-5.0, min(5.0, target - self.pose[name]))
+                self.pose[name] += step
+                self.apply()
+                poll()
 
 
 MOUNT = {
@@ -263,3 +265,30 @@ def test_fix_wrap_saves_each_joint_and_survives_a_bus_error(cfg, tmp_path):
     read = bus.read_positions([j.id for j in new.joints])
     for j in new.joints:
         assert abs(jm.ticks_to_deg(j.name, read[j.id])) < 0.2, j.name
+
+
+def test_travel_past_half_a_turn_from_zero_is_not_folded(cfg):
+    # 2026-12-18: wrist_roll's zero pose was off-centre, its travel reached past 180 deg from it,
+    # and the reading folded onto the other side: a real stop near +85 was saved as +162.
+    mount = dict(MOUNT, wrist_roll=(2048, 1, (-215.0, 85.0)))
+    _, _, res = calibrate(cfg, mount)
+    r = next(r for r in res if r.name == "wrist_roll")
+    lo, hi = r.range_deg
+    assert abs(lo + 215) < 1 and abs(hi - 85) < 1
+    assert any("zero pose was probably off" in n for n in r.notes)
+
+
+def test_only_one_joint_is_recalibrated(cfg, tmp_path):
+    path = tmp_path / "joints.yaml"
+    path.write_text(USER_CAL)
+    before = jc.yaml.safe_load(USER_CAL)["joints"]
+    arm = Arm(cfg, MOUNT)
+    cal = jc.Calibrator(arm.bus, cfg, arm.hand, say=lambda t: None, poll_s=0)
+    res = cal.run("wrist_roll")
+    assert [r.name for r in res] == ["wrist_roll"]
+    jc.save_one(res[0], cal, path)
+    after = jc.yaml.safe_load(path.read_text())["joints"]
+    assert {n: v for n, v in after.items() if n != "wrist_roll"} == \
+        {n: v for n, v in before.items() if n != "wrist_roll"}
+    assert after["wrist_roll"]["offset_ticks"] == 2048 and after["wrist_roll"]["sign"] == 1
+    assert path.read_text().startswith("# Written by")

@@ -51,6 +51,7 @@ class ArmController:
         self._telemetry: dict[str, ServoTelemetry] = {}
         self._last_tick = 0.0
         self._overload_since: dict[str, float] = {}
+        self._overtemp_since: dict[str, float] = {}
         self._thread: threading.Thread | None = None
 
     # ------------------------------------------------------------ lifecycle
@@ -183,8 +184,11 @@ class ArmController:
                         progress[n] = (min(err, best), now)
                     elif now - since > STALL_WINDOW_S:
                         self._stop_here()
+                        load = self.telemetry().get(n)
                         return MoveResult(False, f"contact: {n} stalled {err:.1f} deg short of its target "
-                                                 f"(blocked by something)", contact=True)
+                                                 f"(at {pos[n]:.1f}, wanted {d:.1f} deg"
+                                                 + (f", load {load.load_pct:+.0f}%" if load else "")
+                                                 + "; blocked by something)", contact=True)
             time.sleep(0.02)
         return MoveResult(False, "move timed out (blocked or stalled?)")
 
@@ -307,5 +311,11 @@ class ArmController:
                     self.halt(f"{name} overload {t.load_pct:.0f}% for {now - since:.1f}s")
             else:
                 self._overload_since.pop(name, None)
+            # Sustained too: heating takes minutes, but one corrupted packet read 75 C on the real arm
+            # (2026-12-17, the servo was at 31 C before and after).
             if t.temp_c > sb.max_temp_c:
-                self.halt(f"{name} overtemp {t.temp_c:.0f}C")
+                since = self._overtemp_since.setdefault(name, now)
+                if now - since >= sb.overtemp_hold_s:
+                    self.halt(f"{name} overtemp {t.temp_c:.0f}C for {now - since:.1f}s")
+            else:
+                self._overtemp_since.pop(name, None)

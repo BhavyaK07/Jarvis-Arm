@@ -122,10 +122,12 @@ class Calibrator:
         pos = self.bus.read_positions(list(self.ids.values()))
         return {n: pos[i] for n, i in self.ids.items()}
 
-    def record_zero(self) -> dict[str, int]:
+    def record_zero(self, only: str | None = None) -> dict[str, int]:
         pic = self._picture("zero_pose", {})
-        self.wait("Pose the arm like the zero picture: every joint in the MIDDLE of its travel, "
-                  "jaws CLOSED" + (f"  ({pic})" if pic else "") + ". Hold it still, then press Enter.",
+        what = (f"Put ONLY {only} like the zero picture: the MIDDLE of its travel"
+                + (" (jaws CLOSED)" if only == GRIPPER else "") if only else
+                "Pose the arm like the zero picture: every joint in the MIDDLE of its travel, jaws CLOSED")
+        self.wait(what + (f"  ({pic})" if pic else "") + ". Hold it still, then press Enter.",
                   lambda: False)
         sums = {n: 0 for n in self.ids}
         first = self._read()
@@ -157,8 +159,17 @@ class Calibrator:
             state["sign"] = 1
         res.sign = state["sign"]
 
+        # Follow the joint step by step instead of comparing each reading to the zero pose the
+        # short way round: that folded any travel past 180 deg from zero onto the other side
+        # (wrist_roll 2026-12-18: a stop near +85 was saved as +162).
+        first = self._read()[name]
+        track = {"raw": first, "d": unwrap(first, zero)}
+
         def watch_range() -> bool:
-            d = unwrap(self._read()[name], zero)
+            raw = self._read()[name]
+            track["d"] += unwrap(raw, track["raw"])
+            track["raw"] = raw
+            d = track["d"]
             state["lo"], state["hi"] = min(state["lo"], d), max(state["hi"], d)
             time.sleep(self.poll_s)
             return False
@@ -201,13 +212,18 @@ class Calibrator:
             res.notes.append(f"{WRAP_NOTE} (ticks {a}..{b}). The arm can't drive across it. Fix: "
                              f"python -m jarvis_arm.tools.joint_calib --fix-wrap --port <your port>")
 
-    def run(self) -> list[JointResult]:
+    def run(self, only: str | None = None) -> list[JointResult]:
+        """All joints, or just `only` (the others aren't touched)."""
         if not self.check_bus():
             return []
-        zero = self.record_zero()
-        self.say("Zero recorded: " + ", ".join(f"{n} {t}" for n, t in zero.items()))
+        if only:
+            self.say(f"Calibrating only {only}. Leave the other joints wherever they are.")
+        zero = self.record_zero(only)
+        self.say("Zero recorded: " + ", ".join(f"{n} {t}" for n, t in zero.items() if not only or n == only))
         out = []
         for j in self.joints:
+            if only and j.name != only:
+                continue
             r = self.record_joint(j.name, zero[j.name])
             self.review(r)
             lo, hi = self.limits(r)
@@ -237,6 +253,19 @@ def save(results: list[JointResult], cal: Calibrator, path: Path = CALIB_PATH, p
                     "# offset_ticks = raw tick at joint angle 0 (sim convention), sign = tick\n"
                     "# direction for +angle, limits = measured travel minus 3 deg.\n"
                     + yaml.safe_dump(data, sort_keys=False))
+    return path
+
+
+def save_one(res: JointResult, cal: Calibrator, path: Path = CALIB_PATH) -> Path:
+    """Replace one joint's entry in an existing calibration file; the others stay as they are."""
+    data = yaml.safe_load(path.read_text())
+    lo, hi = cal.limits(res)
+    entry = {"offset_ticks": res.offset_ticks, "sign": res.sign, "min_deg": lo, "max_deg": hi}
+    if res.notes:
+        entry["notes"] = res.notes
+    data["joints"][res.name] = entry
+    header = "".join(line + "\n" for line in path.read_text().splitlines() if line.startswith("#"))
+    path.write_text(header + yaml.safe_dump(data, sort_keys=False))
     return path
 
 
@@ -439,6 +468,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--fix-wrap", action="store_true",
                     help="re-centre joints whose range crosses the 4095->0 wrap (writes servo EEPROM)")
     ap.add_argument("--out", type=Path, default=CALIB_PATH)
+    ap.add_argument("--only", choices=[j.name for j in load_config().joints],
+                    help="re-calibrate just this joint; the others in the file stay as they are")
     a = ap.parse_args(argv)
 
     from ..drivers.servo_bus import FeetechServoBus, ServoBusError
@@ -472,10 +503,15 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         show = None if a.no_pictures else sim_pictures(cfg)
         cal = Calibrator(bus, cfg, terminal_wait, show=show)
-        results = cal.run()
+        if a.only and not a.out.exists():
+            print(f"No {a.out} yet: calibrate all joints first (without --only).")
+            return 1
+        results = cal.run(a.only)
         if not results:
             return 1
-        path = save(results, cal, a.out, port)
+        path = save_one(results[0], cal, a.out) if a.only else save(results, cal, a.out, port)
+        if any(WRAP_NOTE in n for r in results for n in r.notes):
+            print("Its range crosses the servo's wrap point: run --fix-wrap next (it only touches that joint).")
         flagged = [r.name for r in results if r.notes]
         print(f"\nSaved {path}." + (f" Check the notes for: {', '.join(flagged)} (re-run to redo)." if flagged
                                      else " Verify with --check: the numbers should match the sim's pose."))

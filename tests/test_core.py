@@ -119,6 +119,51 @@ def test_overload_triggers_halt(controller, bus, cfg):
     assert controller.halted and "overload" in controller.halt_reason
 
 
+def test_one_hot_reading_does_not_halt_but_sustained_heat_does(controller, bus, cfg):
+    # Real arm 2026-12-17: one corrupted reply read 75 C on a 31 C servo and halted the test.
+    sid = cfg.joints[0].id
+    bus.temp_override[sid] = 75.0
+    time.sleep(0.15)
+    bus.temp_override.pop(sid)
+    time.sleep(cfg.servo_bus.overtemp_hold_s + 0.3)
+    assert not controller.halted
+    bus.temp_override[sid] = 75.0
+    time.sleep(cfg.servo_bus.overtemp_hold_s + 0.5)
+    assert controller.halted and "overtemp" in controller.halt_reason
+
+
+class _FakeSdk:
+    """Feetech SDK stand-in: replies to the 8-byte telemetry read from a script."""
+    COMM_SUCCESS = 0
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+
+    def readTxRx(self, port, i, addr, n):
+        return self.replies.pop(0), 0, 0
+
+
+def test_bus_filters_temperature_spikes_but_follows_real_heat():
+    from jarvis_arm.drivers.servo_bus import TEMP_CONFIRM_READS, FeetechServoBus
+
+    def reply(temp, volts=122):
+        return [0, 8, 0, 0, 0, 0, volts, temp]
+
+    bus = FeetechServoBus("/dev/null")
+    # The real arm's sequence (servo 4, 2026-12-17), then slow real heating, then a sustained jump.
+    temps = [32, 44, 105, 105, 32, 33, 35, 38, 41] + [70] * TEMP_CONFIRM_READS
+    bus._scs = bus._pkt = _FakeSdk([reply(t) for t in temps])
+    seen = [bus.read_telemetry([1])[1].temp_c for _ in temps]
+    assert seen[:5] == [32, 32, 32, 32, 32]                  # spikes ignored, no error
+    assert seen[5:9] == [33, 35, 38, 41]                     # gradual heating passes through
+    assert seen[-1] == 70 and seen[-2] == 41                 # a level that holds is believed
+    assert bus.temp_glitches[1] >= 3
+
+    bus._pkt.replies = [reply(31, volts=3), reply(31, volts=3)]
+    with pytest.raises(Exception, match="implausible"):      # impossible voltage twice: a bus error
+        bus.read_telemetry([1])
+
+
 def test_scene_merges_renamed_object_but_not_neighbours():
     s = Scene()
     a = s.observe("red block", 0.20, 0.00, 1.0)        # scan's name
