@@ -1,0 +1,152 @@
+# Jarvis-Arm runtime configuration.
+# Secrets (API keys) live in .env, never here. See .env.example.
+
+mode: mock            # mock | sim | hardware   (CLI --sim / --hardware override)
+
+logging:
+  level: INFO
+  dir: logs           # every API call / task trace is written here (gitignored)
+
+voice:
+  input: mic          # mic | text        (CLI --text overrides)
+  wake_word: hey_jarvis
+  wake_threshold: 0.3
+  sample_rate: 16000
+  vad_aggressiveness: 2      # 0-3
+  silence_s: 1.2
+  max_utterance_s: 10
+  convo_timeout_s: 12
+  stt_model: whisper-large-v3-turbo
+  language: en
+
+tts:
+  # Tried in order; first one that works is used for the rest of the session.
+  engines: [elevenlabs, piper, espeak, say, print]
+  elevenlabs:
+    voice_id: pNInz6obpgDQGcFmaJgB
+    model_id: eleven_flash_v2_5
+    output_format: mp3_44100_128
+  piper:
+    model_path: null         # e.g. ~/piper/en_US-ryan-medium.onnx
+
+chat:
+  model: qwen/qwen3.8-27b            # llama-3.3-70b retired on Groq; alt: openai/gpt-oss-120b
+  reasoning_effort: low              # gpt-oss/qwen reasoning models; null for non-reasoning models
+  temperature: 0.75
+  max_tokens: 600                    # includes hidden reasoning tokens; spoken length is set by the prompt
+  history_turns: 12          # user+assistant pairs kept (system prompt always kept)
+  humour: 100
+
+agent:
+  model: gemini-robotics-er-2-preview   # ER 1.5/1.6 are deprecated
+  max_calls: 15                # skill calls per task; the TaskRunner aborts beyond this
+  max_retries_per_step: 2      # identical failing call is refused after this many failures
+  api_version: v1beta          # ER 2 is only served via the Interactions API on v1beta
+  thinking_level: low          # planning is easy; low keeps each turn ~2 s
+  temperature: 0.3
+  timeout_s: 20                # a normal turn takes ~2 s
+  retries: 1
+  max_turns: 25                # model round-trips per task (a safety net beyond max_calls)
+  send_frames: true            # attach the scan-pose camera frame to scan/find results
+  frame_max_side_px: 768
+
+# Open-vocabulary grounding (perception/grounding.py). ER 2 is only reachable
+# through the Interactions API on v1beta (generateContent on v1 returns 404).
+grounding:
+  model: gemini-robotics-er-2-preview
+  api_version: v1beta
+  thinking_level: low        # minimal | low | medium | high; ~1.8 s at minimal/low on a simple scene
+  temperature: 0.5
+  max_items: 10
+  max_side_px: 1280          # frames are downscaled to this before upload
+  jpeg_quality: 85
+  timeout_s: 20
+  retries: 1                 # extra attempts on 429/5xx/timeouts
+  log_images: true           # save the exact uploaded frame + annotated copy per call
+
+camera:
+  driver: opencv             # opencv = USB/UVC module (32x32 UVC); picamera2 = Pi ribbon-cable camera
+  index: 0                   # opencv only: which /dev/video*
+  width: 1280
+  height: 720
+
+# VL53L1X in the gripper (drivers/tof.py). Check it with: python -m jarvis_arm.tools.tof_test
+tof:
+  i2c_bus: 1
+  roi: 4                     # 4x4 SPADs = narrow beam like the sim's; 16 = the full 27 deg cone
+  timing_budget_ms: 33
+  offset_mm: 0               # set from tof_test --target-mm
+
+servo_bus:
+  port: /dev/ttyACM0         # macOS: /dev/cu.usbmodem*  (Waveshare adapter)
+  baudrate: 1000000
+  control_hz: 50
+  telemetry_hz: 5
+  max_load_pct: 80           # sustained load above this -> halt
+  overload_hold_s: 0.6       # ...for this long (accel spikes hit 100% briefly; found in sim)
+  max_temp_c: 60
+  overtemp_hold_s: 1.0       # ...for this long (one corrupted reply read 75 C on the real arm)
+  default_speed_dps: 60      # deg/s
+
+# SO-101 joint map. offset_ticks = raw tick at joint angle 0; sign = +1/-1.
+# Joint angles follow the SO-101 MuJoCo model ("new calibration": 0 = middle of
+# each joint's range; +X forward, +pan turns toward -Y). Real-arm calibration
+# (python -m jarvis_arm.tools.joint_calib) writes calib/joints.yaml, which overrides
+# offset_ticks/sign/limits on the real arm so it MATCHES the sim.
+# Limits are in joint degrees and sit at/inside the MJCF ranges.
+joints:
+  - {name: shoulder_pan,  id: 1, offset_ticks: 2048, sign: 1,  min_deg: -110, max_deg: 110}
+  - {name: shoulder_lift, id: 2, offset_ticks: 2048, sign: 1,  min_deg: -100, max_deg: 100}
+  - {name: elbow_flex,    id: 3, offset_ticks: 2048, sign: 1,  min_deg: -96,  max_deg: 96}
+  - {name: wrist_flex,    id: 4, offset_ticks: 2048, sign: 1,  min_deg: -95,  max_deg: 95}
+  - {name: wrist_roll,    id: 5, offset_ticks: 2048, sign: 1,  min_deg: -157, max_deg: 162}
+  - {name: gripper,       id: 6, offset_ticks: 2048, sign: 1,  min_deg: -10,  max_deg: 100}
+
+gripper:
+  fingers: stock             # stock | finray (XLeRobot TPU Fin-Ray fins; sim model in drivers/finray.py)
+  open_deg: 90
+  # closed_deg: unset = per fingers (stock 0, finray -10)
+  pregrasp_deg: 70           # 60 mm between pads, moving finger raised clear while descending (sim-measured)
+  held_min_deg: 4            # stalled this far above closed_deg => holding something
+
+# "Give me X": the arm holds X out at this fixed spot and waits for you to take it
+# (say "got it", or just pull). It never reaches toward your hand.
+handover: {x: 0.26, y: 0.0, z: 0.15, pitch_deg: -45, speed_dps: 30, timeout_s: 30, tug_load_pct: 12}
+
+# Named poses in joint degrees (order = joints above, excluding gripper).
+# Chosen in the SO-101 sim. home = folded UP over the base: forearm, gripper and
+# fingers stay >= 11 cm above the table and within 11 cm of the base, and the move
+# to `scan` never dips below 12.5 cm over the table (the old [0,-80,60,90,0] hung
+# the fingertips 5 cm up at 13 cm out and knocked tall objects there: eval,
+# 2026-11-30). Gravity load at home <= 10%.
+# scan = wrist camera ~20 cm up, tilted 25 deg, looking at (0.22, 0.0).
+named_poses:
+  home: [0, -80, 10, -15, 0]
+  scan: [0, -25, 5, 85, 90]
+
+# Named drop-off spots on the table, base frame metres [x, y]. +y = robot's left.
+locations:
+  center: [0.22, 0.0]
+  left: [0.20, 0.15]
+  right: [0.20, -0.15]
+
+workspace:
+  table_z_m: 0.0             # table plane height in base frame
+  min_radius_m: 0.08
+  max_radius_m: 0.38
+  max_pick_radius_m: 0.25    # picks beyond this fail on the stock jaw (misses, slips); place can go to max_radius_m.
+                             # Revisit when the Fin-Ray gripper is in the sim.
+  min_z_m: 0.005
+
+# MuJoCo simulator (python -m jarvis_arm --sim). Model: python -m jarvis_arm.tools.fetch_so101_model
+sim:
+  model_path: third_party/so101_mjcf/so101_new_calib_camera.xml
+  render_width: 640
+  render_height: 480
+  fps: 10
+  camera_fovy_deg: 70        # vertical FOV; ~100 deg diagonal, like a wide 32x32 module
+  realtime: true
+  objects:                   # size: box = half-extents; cylinder = [radius, half_height]; sphere = [radius]
+    - {label: red cup,     shape: cylinder, size: [0.025, 0.04],         pos: [0.20, 0.07],  rgba: [0.85, 0.12, 0.10, 1], mass: 0.04}
+    - {label: blue bowl,   shape: cylinder, size: [0.055, 0.02],         pos: [0.27, -0.07], rgba: [0.10, 0.30, 0.85, 1], mass: 0.08}
+    - {label: green block, shape: box,      size: [0.015, 0.015, 0.015], pos: [0.17, -0.05], rgba: [0.15, 0.70, 0.20, 1], mass: 0.02}

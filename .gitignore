@@ -4,3 +4,17 @@ __pycache__/
 *.pyc
 .DS_Store
 venv/
+.venv/
+logs/
+calib/*.local.*
+*.egg-info/
+.pytest_cache/
+third_party/
+
+# local-only notes and guides (not pushed)
+notes/
+
+# CAD: own venv (cadquery), downloaded vendor files, generated meshes
+cad/.venv/
+cad/vendor/
+cad/out/
