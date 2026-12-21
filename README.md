@@ -14,14 +14,11 @@ the manipulation logic was developed and is still evaluated.
   <br><em>"Give me the red cup" in the MuJoCo simulation, running the same agent, skills and controller as the real arm.</em>
 </p>
 
-<!--
-  Real robot photos: put them in docs/images/real/ and uncomment this block.
-
 <p align="center">
-  <img src="docs/images/real/arm.jpg" width="420" alt="The assembled Jarvis arm">
-  <img src="docs/images/real/gripper.jpg" width="420" alt="Fin-Ray gripper with the wrist camera and ToF sensor">
+  <img src="docs/images/real/wave.jpg" height="360" alt="The real Jarvis arm raised with its Fin-Ray gripper open, mid-wave">
+  <img src="docs/images/real/arm.jpg" height="360" alt="The assembled Jarvis arm reaching forward with its Fin-Ray gripper">
+  <br><em>The real arm. Left: waving hello (<code>python -m jarvis_arm.tools.wave</code>). Right: reaching forward.</em>
 </p>
--->
 
 ## How it works
 
@@ -149,6 +146,11 @@ skills/  scan · find · pick · place · handover · move_to · home · open/cl
 | `tests/` | pytest suite (mocks and MuJoCo physics) |
 
 ## Hardware
+
+<p align="center">
+  <img src="docs/images/real/side.jpg" width="560" alt="Side view of the SO-101 arm with servo wiring and black TPU Fin-Ray fingers">
+  <br><em>Side view: SO-101 follower arm, STS3215 servos on a daisy-chained bus, TPU Fin-Ray fingers.</em>
+</p>
 
 | Part | Notes |
 |---|---|
